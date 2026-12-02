@@ -1,0 +1,22 @@
+# dsh-circuit-lab bundle patch
+#
+#   - insert:
+#       - id: circuit-lab
+#         name: dsh-circuit-lab
+#
+# profile 层（~/.dsh/profiles/desktop/cordis.patch.yml）可覆盖 config：
+#
+#   - id: circuit-lab
+#     name: dsh-circuit-lab
+#     config:
+#       visionEndpoint: http://127.0.0.1:8080/v1   # 画布里「AI 提取」用的视觉模型端点
+#       solveTimeoutMs: 60000
+#       trace: false
+
+- insert:
+    - id: circuit-lab
+      name: dsh-circuit-lab
+      config:
+        visionEndpoint: http://127.0.0.1:8080/v1
+        solveTimeoutMs: 60000
+        trace: false

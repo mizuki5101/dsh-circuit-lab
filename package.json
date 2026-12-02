@@ -1,0 +1,56 @@
+{
+  "name": "dsh-circuit-lab",
+  "version": "0.1.0",
+  "description": "电路图 ↔ 网表 的翻译器加求解器：画布把题目照片翻成可人工修正的网表，sympy 按网表出解。不生成提示词、不给解题指令 —— 输出只是电路描述，怎么用由调用方决定。求解器默认不注册给模型，需要用户在画布里手动开启。",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "web",
+    "solver",
+    "solve.mjs",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "circuit",
+    "netlist",
+    "sympy",
+    "canvas"
+  ],
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "^3.18.2"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "test": "node --check lib/index.js && node --check lib/client.js"
+  }
+}

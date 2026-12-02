@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>电路题 → 提示词</title>
+<style>
+  :root {
+    --bg: #fafaf8;
+    --panel: #ffffff;
+    --ink: #1b1b1a;
+    --muted: #6d6d6a;
+    --faint: #9a9a96;
+    --line: #e3e3df;
+    --line-soft: #eeeceb;
+    --accent: #2f6fed;
+    --accent-soft: #eaf0fe;
+    --warn: #a86400;
+    --warn-soft: #fdf3e3;
+    --err: #c0392b;
+    --err-soft: #fdecea;
+    --ok: #1c7a4e;
+    --ok-soft: #e9f6ef;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16171a;
+      --panel: #1d1f23;
+      --ink: #e9e9e7;
+      --muted: #9c9d9a;
+      --faint: #6e6f6c;
+      --line: #2f3237;
+      --line-soft: #262a2e;
+      --accent: #6d9bff;
+      --accent-soft: #1e2a44;
+      --warn: #e0a44a;
+      --warn-soft: #32281a;
+      --err: #ef7b70;
+      --err-soft: #33201e;
+      --ok: #6cc79a;
+      --ok-soft: #172c22;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+
+  html, body {
+    margin: 0; height: 100%;
+    font-family: var(--sans);
+    font-size: 13px;
+    color: var(--ink);
+    background: var(--bg);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* 用 flex 而不是 grid：settings-panel 隐藏时 display:none 会让 grid 的行错位，
+     main 会掉进 auto 行、footer 吃掉 1fr，整个画布塌掉半屏。 */
+  body {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+  }
+  main { flex: 1; min-height: 0; }
+  footer { flex: 0 0 auto; }
+
+  /* ── 顶栏 ── */
+  header {
+    display: flex; align-items: center; gap: 8px;
+    padding: 9px 12px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+  }
+  .brand {
+    font-weight: 620; letter-spacing: .2px; white-space: nowrap;
+    padding-right: 6px; color: var(--ink);
+  }
+  .brand em { font-style: normal; color: var(--accent); }
+  #title-input {
+    flex: 1; min-width: 120px;
+    padding: 6px 9px;
+    font: inherit;
+    color: var(--ink);
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+  #title-input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+
+  .btn:disabled { opacity: 0.35; cursor: default; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    padding: 6px 11px;
+    font: inherit; font-size: 12.5px;
+    color: var(--ink);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background .12s, border-color .12s;
+  }
+  .btn:hover { background: var(--bg); border-color: var(--faint); }
+  .btn:active { transform: translateY(.5px); }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .btn.primary { color: #fff; background: var(--accent); border-color: var(--accent); }
+  .btn.primary:hover { filter: brightness(1.06); }
+  .btn.ghost { background: transparent; }
+  .btn.danger { color: var(--err); border-color: var(--line); }
+  .btn.danger:hover { background: var(--err-soft); border-color: var(--err); }
+  .btn.small { padding: 3px 8px; font-size: 12px; }
+
+  /* ── 设置条 ── */
+  #settings-panel {
+    display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+    padding: 8px 12px;
+    background: var(--warn-soft);
+    border-bottom: 1px solid var(--line);
+    font-size: 12px;
+  }
+  #settings-panel label { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+  #settings-panel input {
+    padding: 4px 7px; font: inherit; font-family: var(--mono); font-size: 12px;
+    color: var(--ink); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 5px;
+    width: 220px;
+  }
+  #settings-panel input#apikey { width: 140px; }
+
+  /* ── 主区 ── */
+  main {
+    display: grid;
+    grid-template-columns: 158px 1fr 430px;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  /* 左：元件面板 */
+  aside.palette-wrap {
+    background: var(--panel);
+    border-right: 1px solid var(--line);
+    overflow-y: auto;
+    padding: 10px 8px;
+  }
+  .palette-group { margin-bottom: 12px; }
+  .palette-title {
+    font-size: 11px; color: var(--faint); letter-spacing: .4px;
+    padding: 0 4px 5px; text-transform: uppercase;
+  }
+  .palette-row { display: flex; flex-wrap: wrap; gap: 4px; }
+  .palette-item {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    width: 44px; height: 50px;
+    padding: 2px 0;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    cursor: pointer;
+    color: var(--ink);
+  }
+  .palette-item span { font-size: 10px; color: var(--muted); margin-top: -2px; }
+  .palette-item:hover { background: var(--bg); border-color: var(--line); }
+  .palette-item.active { background: var(--accent-soft); border-color: var(--accent); }
+  .palette-item.active span { color: var(--accent); }
+  .mini { color: var(--ink); }
+
+  /* 中：画布 */
+  .canvas-wrap { position: relative; min-width: 0; background: var(--bg); }
+  #canvas { width: 100%; height: 100%; display: block; cursor: default; touch-action: none; }
+  #canvas.placing { cursor: crosshair; }
+
+  .canvas-tools {
+    position: absolute; left: 12px; top: 12px;
+    display: flex; align-items: center; gap: 10px;
+    padding: 5px 10px;
+    background: color-mix(in srgb, var(--panel) 88%, transparent);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    backdrop-filter: blur(6px);
+    font-size: 11.5px; color: var(--muted);
+  }
+  .canvas-tools input[type=range] { width: 84px; accent-color: var(--accent); }
+  #tool-hint {
+    position: absolute; left: 12px; bottom: 12px;
+    padding: 5px 10px;
+    font-size: 11.5px; color: var(--accent);
+    background: var(--accent-soft);
+    border-radius: 6px;
+  }
+  #tool-hint:empty { display: none; }
+
+  /* SVG 元素样式 */
+  .grid-rect { fill: url(#grid); }
+  .comp { cursor: move; }
+  .comp .hitbox { fill: transparent; }
+  .comp .sym { color: var(--ink); }
+  .comp.sel .sym { color: var(--accent); }
+  .comp.orphan .sym { color: var(--warn); }
+  .comp.orphan .ref { fill: var(--warn); }
+  .hint-warn {
+    margin: 8px 0; padding: 6px 9px;
+    font-size: 11.5px; line-height: 1.55;
+    color: var(--warn); background: var(--warn-soft);
+    border-radius: 5px;
+  }
+  .comp .selbox { fill: none; stroke: var(--accent); stroke-width: 1; stroke-dasharray: 3 3; opacity: .8; }
+  .comp .ref { font-size: 11px; font-weight: 600; fill: var(--ink); font-family: var(--mono); }
+  .comp .val { font-size: 10.5px; fill: var(--muted); font-family: var(--mono); }
+  /* 引脚：常驻但淡，鼠标移到元件上才亮起来。
+     外层 .pin-hit 是透明的点击区，比视觉圆点大，免得到处瞄准。 */
+  .comp .pin {
+    fill: var(--panel); stroke: var(--accent); stroke-width: 1.4;
+    opacity: 0.4; transition: opacity 0.12s ease, r 0.12s ease;
+  }
+  .comp .pin-hit { fill: transparent; pointer-events: all; cursor: crosshair; }
+  .comp:hover .pin { opacity: 1; }
+  .comp .pin.hot { fill: var(--accent); opacity: 1; }
+  /* 待连状态下，全图的引脚都提亮，方便看清下一个能点到哪 */
+  svg.wiring .comp .pin { opacity: 1; }
+  .comp .polarity {
+    font-size: 12px; font-family: var(--mono); font-weight: 700;
+    fill: var(--ink);
+    paint-order: stroke;
+    stroke: var(--bg); stroke-width: 3.5; stroke-linejoin: round;
+    pointer-events: none; user-select: none;
+  }
+  .comp.sel .polarity { fill: var(--accent); }
+  .comp .curdir { stroke: var(--faint); stroke-width: 1.3; stroke-linecap: round; }
+  .comp .curhead { fill: var(--faint); }
+  .comp.sel .curdir { stroke: var(--accent); }
+  .comp.sel .curhead { fill: var(--accent); }
+  .chk { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+  .chk input { margin: 0; accent-color: var(--accent); }
+  .dir-row { display: flex; align-items: center; gap: 8px; flex: 1; }
+  .wire .wcur { stroke: var(--muted); stroke-width: 1.4; stroke-linecap: round; }
+  .wire .whead { fill: var(--muted); }
+  .wire .wlabel {
+    font-size: 11.5px; font-family: var(--mono); font-weight: 700;
+    fill: var(--ink); paint-order: stroke;
+    stroke: var(--bg); stroke-width: 3.5; stroke-linejoin: round;
+  }
+  .wire.sel .wcur { stroke: var(--accent); }
+  .wire.sel .whead { fill: var(--accent); }
+  .hint-muted { margin: 6px 0 10px; font-size: 11.5px; color: var(--faint); line-height: 1.5; }
+  .dir-state { font-size: 12px; color: var(--muted); flex: 1; }
+  .wire line { stroke: var(--ink); stroke-width: 1.7; stroke-linecap: round; }
+  .wire line.hit { stroke: transparent; stroke-width: 12; }
+  .wire circle { fill: var(--ink); }
+  .wire.sel line { stroke: var(--accent); }
+  .wire.sel circle { fill: var(--accent); }
+  .wire:hover line { stroke: var(--accent); }
+  /* 选中/悬停要看得出来：加粗正常线（命中带仍然透明，见下） */
+  .wire.sel line:not(.hit) { stroke-width: 3.2; }
+  .wire:hover line:not(.hit) { stroke-width: 2.4; }
+  /* 命中带是 12px 宽的透明点击区，本身永远不该被画出来。
+     上面两条选择器（.wire.sel line / .wire:hover line）优先级和 .wire line.hit 相同、
+     又写在后面，会把这条粗带染成高亮色 —— 结果选中时线看起来特别粗，
+     拐角处两段粗带交叠，就"能看见折点"了。 */
+  .wire.sel line.hit,
+  .wire:hover line.hit,
+  .wire line.hit { stroke: transparent; }
+  /* 悬空的线头：空心小方块，提示这条线还没接上 */
+  /* 折点接了第三条线就不再是拐弯，画成实心点，和连接点一致 */
+  .comp .branchdot { fill: var(--ink); }
+
+  .comp .dangling {
+    fill: var(--bg);
+    stroke: var(--warn);
+    stroke-width: 1.6;
+    /* 不能吃掉点击：否则点这个线头会选中折点，而不是从这里继续拉线 */
+    pointer-events: none;
+  }
+  /* 待连状态下，导线是合法的落点，给个准星告诉用户「这里可以接」 */
+  svg.wiring .wire .hit { cursor: crosshair; }
+  svg.wiring .wire:hover line { stroke: var(--accent); stroke-width: 2.6; }
+  .preview { stroke: var(--accent); stroke-width: 1.4; stroke-dasharray: 4 4; fill: none; }
+  /* 吸附到某个引脚/节点时的提示圈 */
+  .preview-snap {
+    fill: none; stroke: var(--accent); stroke-width: 1.6;
+    stroke-dasharray: 2 2; pointer-events: none;
+  }
+
+  /* 右：属性 + 输出 */
+  aside.right {
+    display: grid;
+    grid-template-rows: auto 1fr;
+    min-height: 0;
+    background: var(--panel);
+    border-left: 1px solid var(--line);
+  }
+  .inspector-wrap {
+    padding: 10px 12px 12px;
+    border-bottom: 1px solid var(--line);
+    overflow-y: auto;
+    max-height: 44vh;
+  }
+  h2 {
+    margin: 0 0 8px;
+    font-size: 11px; font-weight: 600; letter-spacing: .5px;
+    color: var(--faint); text-transform: uppercase;
+  }
+  #inspector .empty p { margin: 4px 0; color: var(--muted); line-height: 1.6; }
+  #inspector .empty .muted { color: var(--faint); font-size: 12px; }
+  kbd {
+    font-family: var(--mono); font-size: 11px;
+    padding: 1px 4px; border: 1px solid var(--line); border-radius: 4px;
+    background: var(--bg);
+  }
+  .field { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .field label { width: 76px; flex: 0 0 auto; color: var(--muted); font-size: 12px; }
+  .field input, .field select {
+    flex: 1; min-width: 0;
+    padding: 5px 8px; font: inherit; font-family: var(--mono); font-size: 12px;
+    color: var(--ink); background: var(--bg);
+    border: 1px solid var(--line); border-radius: 5px;
+  }
+  .field input:focus, .field select:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+  .field .mono { font-family: var(--mono); font-size: 12px; color: var(--ink); }
+  .row { display: flex; gap: 8px; margin-top: 10px; }
+  .row .btn { flex: 1; }
+
+  .output-wrap { display: flex; flex-direction: column; min-height: 0; }
+  .tabs {
+    display: flex; align-items: center; gap: 2px;
+    padding: 7px 10px; border-bottom: 1px solid var(--line);
+  }
+  .tab {
+    padding: 4px 10px; font: inherit; font-size: 12px;
+    color: var(--muted); background: transparent;
+    border: none; border-radius: 5px; cursor: pointer;
+  }
+  .tab:hover { background: var(--bg); }
+  .tab.active { color: var(--accent); background: var(--accent-soft); font-weight: 550; }
+  .stats { margin-left: auto; font-size: 11px; color: var(--faint); font-family: var(--mono); }
+  #btn-copy { margin-left: 8px; }
+
+  .gen-note {
+    padding: 4px 14px 5px;
+    font-size: 11px; color: var(--faint);
+    border-bottom: 1px solid var(--line-soft);
+    background: var(--panel);
+  }
+  #out-pre {
+    flex: 1; margin: 0; padding: 12px 14px;
+    overflow: auto;
+    font-family: var(--mono); font-size: 12px; line-height: 1.65;
+    color: var(--ink);
+    white-space: pre-wrap; word-break: break-word;
+    tab-size: 2;
+  }
+  .warnings {
+    margin: 0; padding: 8px 14px 10px 30px;
+    max-height: 120px; overflow-y: auto;
+    font-size: 11.5px; color: var(--warn);
+    background: var(--warn-soft);
+    border-top: 1px solid var(--line);
+  }
+  .warnings:empty { display: none; }
+  .warnings li { margin: 2px 0; }
+
+  /* 底部状态栏 */
+  footer {
+    display: flex; align-items: center; gap: 10px;
+    padding: 6px 12px;
+    font-size: 11.5px;
+    color: var(--muted);
+    background: var(--panel);
+    border-top: 1px solid var(--line);
+  }
+  #status { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status[data-kind=ok] { color: var(--ok); }
+  #status[data-kind=warn] { color: var(--warn); }
+  #status[data-kind=error] { color: var(--err); }
+  #status[data-kind=busy] { color: var(--accent); }
+  #warn-badge {
+    padding: 1px 7px; border-radius: 10px;
+    font-size: 11px; color: var(--warn); background: var(--warn-soft);
+  }
+  .kbd-hint { color: var(--faint); font-size: 11px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">电路题 <em>→</em> 提示词</div>
+  <input id="title-input" placeholder="题干（可手填，也可由 AI 转录后修改）">
+  <label class="btn" for="btn-upload">上传图片</label>
+  <input type="file" id="btn-upload" accept="image/*" hidden>
+  <button class="btn primary" id="btn-extract">AI 提取</button>
+  <button class="btn" id="btn-solve">符号求解</button>
+  <button class="btn ghost" id="btn-demo">示例</button>
+  <button class="btn ghost" id="btn-ortho" title="把斜着连的线一键拉成直角">直角化</button>
+  <button class="btn ghost" id="btn-undo" title="撤销 (Ctrl+Z)">撤销</button>
+  <button class="btn ghost" id="btn-redo" title="重做 (Ctrl+Shift+Z)">重做</button>
+  <button class="btn ghost" id="btn-settings">端点</button>
+  <button class="btn ghost" id="btn-save">保存</button>
+  <label class="btn ghost" for="btn-load">载入</label>
+  <input type="file" id="btn-load" accept="application/json" hidden>
+  <button class="btn ghost" id="btn-clear">清空</button>
+  <label class="chk" id="expose-wrap" hidden title="开启后模型可以在对话里调用求解器核对结果；每个新对话默认关闭">
+    <input type="checkbox" id="expose-tool"> 允许模型调用求解器
+  </label>
+</header>
+
+<div id="settings-panel" hidden>
+  <label>端点 <input id="endpoint" spellcheck="false"></label>
+  <label>模型 <input id="model" spellcheck="false"></label>
+  <label>API Key <input id="apikey" type="password" spellcheck="false" placeholder="本地可留空"></label>
+  <button class="btn small" id="btn-probe">测试连接</button>
+</div>
+
+<main>
+  <aside class="palette-wrap">
+    <div id="palette"></div>
+  </aside>
+
+  <div class="canvas-wrap">
+    <svg id="canvas">
+      <defs>
+        <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+          <circle cx="0" cy="0" r="1.25" fill="currentColor" opacity="0.24"/>
+        </pattern>
+      </defs>
+      <g id="viewport">
+        <rect class="grid-rect" x="-4000" y="-4000" width="8000" height="8000" style="color: var(--ink)"/>
+        <g id="bg-layer"></g>
+        <g id="wire-layer"></g>
+        <g id="comp-layer"></g>
+        <g id="overlay"></g>
+      </g>
+    </svg>
+    <div class="canvas-tools">
+      <label>底图 <input type="range" id="bg-opacity" min="0" max="100" value="40"></label>
+      <label class="chk"><input type="checkbox" id="show-current" checked> 电流方向</label>
+      <label class="chk" title="只允许横平竖直地走线"><input type="checkbox" id="ortho" checked> 正交</label>
+      <span class="kbd-hint">滚轮缩放 · 空白处拖动平移 · W 连线 · R 旋转</span>
+    </div>
+    <div id="tool-hint"></div>
+  </div>
+
+  <aside class="right">
+    <section class="inspector-wrap">
+      <h2>属性</h2>
+      <div id="inspector"></div>
+    </section>
+    <section class="output-wrap">
+      <div class="tabs">
+        <button class="tab active" data-tab="prompt">电路描述</button>
+        <button class="tab" data-tab="netlist">网表</button>
+        <span class="stats" id="stats"></span>
+        <button class="btn small" id="btn-copy">复制</button>
+      </div>
+      <div class="gen-note">以下由脚本按画布拓扑生成。不含任何解题指令 —— 怎么用由你决定。</div>
+      <pre id="out-pre"></pre>
+      <ul class="warnings" id="warnings"></ul>
+    </section>
+  </aside>
+</main>
+
+<footer>
+  <span id="status"></span>
+  <span id="warn-badge" hidden></span>
+</footer>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>
