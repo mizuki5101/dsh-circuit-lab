@@ -188,7 +188,8 @@ node test/extract-mock.mjs   # 13 项：提取请求体与回填（假 fetch，�
 ```
 
 画布自身的指针层自检：打开 `…/circuit-lab/app/index.html?uicheck=1`，
-结果打印在右侧输出区，标题会变成 `UICHECK PASSED` / `UICHECK FAILED`（当前 33 项）。
+结果打印在右侧输出区，标题会变成 `UICHECK PASSED` / `UICHECK FAILED`。
+要在**有窗口的浏览器**里打开 —— 无头浏览器（headless）下指针事件模拟不可靠，会稳定报一批假失败。
 
 ## 已知边界
 
