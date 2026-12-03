@@ -209,6 +209,40 @@ const toolRoute = findRoute('/circuit-lab/tool')
   ok('自带 netlist 的源值进方程', vals.some((v) => v.startsWith('3')), JSON.stringify(sol).slice(0, 120))
 }
 
+/* ── 8b. 模型自带网表里的三端器件（pins 形式）─────────────── */
+
+{
+  const def = registered[0]
+  const result = await def.execute({
+    netlist: {
+      ground: 'GND',
+      branches: [
+        { id: 'VCC', type: 'V', value: '12', a: 'vcc', b: 'GND' },
+        { id: 'RC', type: 'R', value: '3k', a: 'vcc', b: 'C' },
+        { id: 'RB', type: 'R', value: '300k', a: 'vcc', b: 'B' },
+        { id: 'Q1', type: 'NPN', value: 'β=100', pins: { C: 'C', B: 'B', E: 'GND' } },
+      ],
+    },
+  }, { agent })
+  const sol = result.solutions || {}
+  ok('三端器件能用 pins 表达', !!sol.v_C && !!sol.v_B, JSON.stringify(sol).slice(0, 140))
+  ok('三端解出放大区', (result.operatingPoints || []).find((p) => p.id === 'Q1')?.state === '放大区',
+    JSON.stringify(result.operatingPoints || []).slice(0, 120))
+  ok('i_C 约 3.76mA', Math.abs(parseFloat(sol.i_Q1_C) - 0.00376) < 2e-4, String(sol.i_Q1_C))
+
+  // 只给 a/b 而不给第三脚，必须明确报错，不能静默丢引脚
+  const bad = await def.execute({
+    netlist: {
+      ground: 'GND',
+      branches: [
+        { id: 'V1', type: 'V', value: '1', a: 'A', b: 'GND' },
+        { id: 'Q1', type: 'NPN', value: 'β=100', a: 'A', b: 'GND' },
+      ],
+    },
+  }, { agent })
+  ok('三端器件缺脚要报错', /有 3 个引脚/.test(bad.error || ''), String(bad.error).slice(0, 100))
+}
+
 /* ── 9. 非线性：二极管自动切到 ngspice ───────────────────── */
 
 {
@@ -289,8 +323,9 @@ const toolRoute = findRoute('/circuit-lab/tool')
       ],
     },
   }, { agent })
-  ok('强制 spice 能解纯线性电路', Math.abs(parseFloat(result.solutions?.v_N2) - 2.5) < 1e-6,
-    String(result.solutions?.v_N2))
+  ok('强制 spice 能解纯线性电路', Math.abs(parseFloat(result.solutions?.v_B) - 2.5) < 1e-6,
+    JSON.stringify(result.solutions))
+  ok('节点名跟着网表走', Object.keys(result.solutions || {}).includes('v_B'), JSON.stringify(result.solutions))
 }
 
 /* ── 12. 参数不是数值时如实报错，不猜 ───────────────────── */

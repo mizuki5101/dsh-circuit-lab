@@ -1031,6 +1031,10 @@ function renderInspector() {
     <div class="field"><label>参数</label>
       <input id="f-value" value="${esc(c.value || '')}" placeholder="${esc(def.valueHint || '')}">
     </div>
+    ${(c.type === 'NMOS' || c.type === 'PMOS') ? `
+      <div class="field"><label>跨导系数 KP</label>
+        <input id="f-kp" value="${esc((c.props && c.props.kp) || '')}" placeholder="如 1m（A/V²），留空按 1m">
+      </div>` : ''}
     ${c.type === 'TRANSFORMER' ? `
       <div class="field"><label>同名端</label>
         <select id="f-dot">
@@ -1080,6 +1084,13 @@ function renderInspector() {
     renderOutput()
     renderCanvas()
     renderQuiet()
+  }
+  const kpField = $('#f-kp', el.inspector)
+  if (kpField) {
+    kpField.oninput = (e) => {
+      c.props = { ...(c.props || {}), kp: e.target.value }
+      renderOutput()
+    }
   }
   if (isCtrl) {
     $('#f-ctrl', el.inspector).oninput = (e) => {

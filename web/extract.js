@@ -23,7 +23,7 @@ JSON 结构：
 {
   "title": "题干文字（把图中的中文/英文说明、已知条件、所求量原样转录）",
   "components": [
-    { "id": "R1", "type": "R", "value": "10kΩ", "x": 0.35, "y": 0.42, "rot": 0, "gain": "", "dot": "" }
+    { "id": "R1", "type": "R", "value": "10kΩ", "x": 0.35, "y": 0.42, "rot": 0, "gain": "", "dot": "", "kp": "" }
   ],
   "connections": [
     { "from": "R1.1", "to": "V1.+" }
@@ -48,6 +48,7 @@ JSON 结构：
 - 图上标注与题干冲突时，value 保持图上标注，并把冲突写进 uncertain，不要自己选一个
 - 判断独立源的方向：符号是圆圈里带 "+/-" 的是电压源（V）；带箭头的是电流源（I）
 - gain 只在受控源（VCVS/CCVS/VCCS/CCCS）里填系数，形如 "3" 或 "2kΩ"；其他元件留空
+- kp 只在 NMOS/PMOS 里填跨导系数 μCox(W/L)，形如 "1m"；图上没写就留空
 - 受控源还要加一个 "ctrl" 字段，填控制量所在元件的位号，例如 "R2"
 
 引脚名约定：
@@ -137,6 +138,7 @@ export function normalizeExtraction(raw) {
       props: {
         ...(c.gain ? { gain: String(c.gain) } : {}),
         ...(c.ctrl ? { ctrl: String(c.ctrl) } : {}),
+        ...(c.kp ? { kp: String(c.kp) } : {}),
         ...(c.dot === 'opposite' || c.dot === 'same' ? { dot: String(c.dot) } : {}),
       },
     })

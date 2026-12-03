@@ -132,6 +132,20 @@ export function buildTopology(doc) {
     groups.get(r).push(v)
   }
 
+  // 接线端点上的「节点名提示」：模型自带网表时写了 a/b/c 这些名字，
+  // 就让节点也叫这个名字，而不是一律 N1/N2 —— 否则返回的 v_N1 对不上它自己写的 A。
+  const labelHint = new Map()
+  for (const c of comps) {
+    const no = c.props && c.props.nodeOf
+    if (!no || typeof no !== 'object') continue
+    for (const [pin, label] of Object.entries(no)) {
+      const v = vertex(c.id, pin)
+      const text = label === undefined || label === null ? '' : String(label).trim()
+      // 只有合法标识符才拿来当节点名，否则退回 N 编号（节点名会进方程）
+      if (dsu.parent.has(v) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(text)) labelHint.set(v, text)
+    }
+  }
+
   const isGndRoot = gndRoots.length > 0 ? dsu.find(gndRoots[0]) : null
   const roots = [...groups.keys()]
   // 参考地排最前，其余按首次出现顺序
@@ -139,9 +153,18 @@ export function buildTopology(doc) {
 
   const nets = []
   let counter = 0
+  const usedIds = new Set(['GND'])
   for (const r of roots) {
     const isGnd = r === isGndRoot
-    const id = isGnd ? 'GND' : `N${++counter}`
+    let id = 'GND'
+    if (!isGnd) {
+      let label = null
+      for (const v of groups.get(r)) {
+        if (labelHint.has(v)) { label = labelHint.get(v); break }
+      }
+      id = label && !usedIds.has(label) ? label : `N${++counter}`
+      usedIds.add(id)
+    }
     const pins = groups.get(r).map((v) => {
       const [comp, pin] = v.split(':')
       // 连接点不是电气端点，打个标记，渲染时过滤掉（但拓扑里保留，连通性靠它）
@@ -858,7 +881,12 @@ export function emitSpice(topo, doc) {
       if (vthRaw === null) notes.push(`${comp.id} 没填 Vth，按 ${vth}V 建模`)
       const rawKp = comp.props && comp.props.kp !== undefined && comp.props.kp !== ''
         ? comp.props.kp : null
-      const kp = num(rawKp)
+      // KP 也可以直接写在参数框里（"Vth=2V KP=1m"），画布不强制用户去另一个字段填
+      let kp = num(rawKp)
+      if (kp === null) {
+        const m = /KP\s*=\s*([^\s,;，；]+)/i.exec(String(comp.value || ''))
+        if (m) kp = num(m[1])
+      }
       if (kp === null) notes.push(`${comp.id} 没填跨导系数 KP，按 ${DEFAULT_MOS_KP} A/V² 建模`)
       const name = spiceName(comp.id, comp.type)
       // SPICE 的 MOS 节点顺序固定是 D G S B；画布没有衬底引脚，衬底接源极
