@@ -532,5 +532,47 @@ const toolRoute = findRoute('/circuit-lab/tool')
   ok('曲线给出末值与采样', /末值 4\.966/.test(text) && /\(0, 0\)/.test(text), text.slice(-320))
 }
 
+/* ── 19. 原始 SPICE 网表（模型自己写，完整权限）────────── */
+
+{
+  const def = registered[0]
+
+  const cir = `* model-authored
+V1 in 0 DC 5
+R1 in a 1k
+D1 a 0 Dmod
+.model Dmod D(Is=1.7e-15 N=1)
+.control
+op
+print all
+print @d1[id]
+.endc
+.end`
+  const r = await def.execute({ spice: cir }, { agent })
+  ok('原始网表能跑', !!r.solutions && r.solutions.a !== undefined, JSON.stringify(r.solutions || {}).slice(0, 160))
+  ok('原始网表标记 source=model', r.source === 'model', String(r.source))
+  ok('原始网表能取器件内部量', r.solutions && r.solutions['@d1[id]'] !== undefined,
+    Object.keys(r.solutions || {}).join(','))
+  ok('原始网表回传 stdout 供核对', typeof r.stdout === 'string' && r.stdout.length > 0, String(r.stdout).length)
+
+  const bad = await def.execute({ spice: 'V1 a 0 DC 1\n.shell whoami\nR1 a 0 1k\n.end' }, { agent })
+  ok('.shell 被拒绝', /\.shell/.test(bad.error || ''), String(bad.error).slice(0, 90))
+
+  // .meas：模型自己决定怎么从瞬态里取数
+  const tr = await def.execute({
+    spice: `* tran by model
+V1 in 0 PULSE(0 5 0 1n 1n 10m 20m)
+R1 in a 1k
+C1 a 0 1u
+.control
+tran 100u 3m
+meas tran vfinal FIND v(a) AT=3m
+.endc
+.end`,
+  }, { agent })
+  ok('原始网表的 .meas 能读回', !!tr.solutions && Math.abs(parseFloat(tr.solutions.vfinal) - 4.75) < 0.1,
+    JSON.stringify(tr.solutions || {}).slice(0, 140))
+}
+
 console.log(`\n${fail === 0 ? '全部通过' : '有失败项'}：${pass} 通过 / ${fail} 失败`)
 process.exit(fail === 0 ? 0 : 1)

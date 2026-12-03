@@ -118,8 +118,18 @@ T 型连接的做法是在落点插入一个**单引脚的连接点元件**，�
 
 开启后模型可以：
 
-- `circuit_solve({})` → 解画布上当前的电路（推荐，模型不可能写错网表）
-- `circuit_solve({ netlist })` → 自己指定电路（用于验证变体）
+- `circuit_solve({})` → 解画布上当前的电路（**首选**，模型不可能写错网表）
+- `circuit_solve({ netlist })` → 自己指定电路，host 翻成 SPICE（用于验证变体）
+- `circuit_solve({ spice })` → 直接给一份完整 SPICE 网表（**完整权限**）
+
+三种方式是**按优先级**写在工具描述里的：能用画布就别自己描述电路，能写结构化
+netlist 就别写 SPICE。因为每往下一层，出错的面就大一圈 —— 画布不可能写错，
+SPICE 网表写错了 ngspice 会给一个精确但错误的答案。
+
+`spice` 这条通道只有一条硬限制：**`.shell` 会被拒绝**。它在 batch 模式下执行系统
+命令，跟电路仿真没关系。其余指令（`.model`、`.options`、`.temp`、`.meas`、任意
+`.control`）都不限。结果从 stdout 里读 `name = value` 与 `@dev[param] = value`，
+所以要用 `print` 或 `.meas` 输出，`wrdata` 写的文件读不到。
 
 电路里有二极管、三极管、MOS 时会**自动改用 ngspice 求直流工作点**，返回里会给出每个器件
 落在哪个工作区（导通/截止、放大/饱和、线性/饱和区），以及判定所依据的实测数值。
@@ -183,7 +193,7 @@ profile 里装的其他插件会一起遭殃（恢复靠 `pnpm install --prefer-
 ## 自检
 
 ```bash
-node test/host-smoke.mjs     # 58 项：路由、工具开合、会话隔离、四种分析、参数回填、注入防护
+node test/host-smoke.mjs     # 64 项：路由、工具开合、会话隔离、四种分析、原始网表、参数回填、注入防护
 node test/extract-mock.mjs   # 13 项：提取请求体与回填（假 fetch，不需要模型在线）
 ```
 

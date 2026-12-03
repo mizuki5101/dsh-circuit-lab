@@ -54,7 +54,8 @@ export function parseSpiceOutput(text) {
     }
 
     // v1#branch = -4.26e-03  /  a = 7.38e-01
-    m = line.match(/^([A-Za-z0-9_#.]+)\s*=\s*([-+0-9.eE]+)$/)
+    // vfinal = 4.75e+00      /  vmax = 4.75e+00 at= 3e-03（.meas 的尾注要容忍）
+    m = line.match(/^([A-Za-z0-9_#.]+)\s*[=:]\s*([-+0-9.eE]+)(?=$|\s)/)
     if (m) {
       const key = m[1]
       const val = parseFloat(m[2])
