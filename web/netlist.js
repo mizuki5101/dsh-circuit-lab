@@ -631,6 +631,423 @@ export function renderNetlist(topo, eqs) {
   return lines.join('\n')
 }
 
+/* ── SPICE 网表（给 ngspice 批处理用）──────────────────────── */
+
+/**
+ * 为什么要有这一层：
+ * sympy 只解线性电路，二极管/三极管/MOS 必须交给 ngspice 迭代。
+ * 但**不能让模型自己写 SPICE** —— 那等于把「你画，我不猜」的护栏拆了。
+ * 所以画布这份拓扑，由这里翻成 SPICE，模型只说「解画布这张图」。
+ *
+ * 翻译原则：
+ *   - 只翻译，不补参数。值不是数值就报错，不猜。
+ *   - 每次翻译都记录探针，返回时把器件工作点一并取回来。
+ *   - 近似的地方（开关当电阻、理想运放当 1e6 增益源、变压器用互感）显式写进 notes。
+ */
+
+const SPICE_NODE = (netId) => (netId === 'GND' ? '0' : String(netId).toLowerCase())
+
+const SPICE_PREFIX = {
+  R: 'R', C: 'C', L: 'L', V: 'V', I: 'I', D: 'D',
+  VCVS: 'E', CCVS: 'H', VCCS: 'G', CCCS: 'F', SW: 'S', NPN: 'Q', PNP: 'Q', NMOS: 'M', PMOS: 'M',
+}
+
+/** SPICE 认元件名的首字母，位号不对就补前缀（模型自带网表时常见） */
+function spiceName(id, type) {
+  const pref = SPICE_PREFIX[type] || 'X'
+  const text = String(id)
+  return text.toUpperCase().startsWith(pref) ? text : pref + text
+}
+
+/**
+ * 位号会原样写进网表文件，所以必须卡死字符集。
+ * 不卡的话，一个带换行的位号就能往网表里加一行 `.shell` —— 那是本地命令执行。
+ */
+const SAFE_SPICE_ID = /^[A-Za-z0-9_]+$/
+
+/** 从 "Vth=2V" / "-2" / "导通0.7V" 里抠第一个数（parseValue 对中文前缀会返回 null） */
+function firstNumber(raw) {
+  const m = String(raw === undefined || raw === null ? '' : raw)
+    .match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/)
+  return m ? parseFloat(m[0]) : null
+}
+
+/** SPICE 数值格式：大/小数量级走指数，其余保持短 */
+function spiceNum(v) {
+  if (v === null || v === undefined || !Number.isFinite(v)) return null
+  const a = Math.abs(v)
+  if (a !== 0 && (a < 1e-4 || a >= 1e6)) return v.toExponential(6)
+  return String(parseFloat(v.toPrecision(8)))
+}
+
+const THERMAL_V = 0.025852 // 27°C 的热电压 kT/q
+
+/**
+ * 反推二极管的 Is，使「1mA 时正向压降 ≈ vf」。
+ * 教学题给的是「导通 0.7V」，SPICE 的模型参数是 Is/N，两者要能对上，
+ * 否则解出来的 v_D 会是 0.6V 而不是题目要的 0.7V。
+ */
+function diodeSaturationCurrent(vf) {
+  return 1e-3 * Math.exp(-vf / THERMAL_V)
+}
+
+/** 画布没给 MOS 的跨导系数，用 mA/V² 量级的默认值，并写进 notes */
+const DEFAULT_MOS_KP = 1e-3
+
+/**
+ * 把拓扑翻成一份可批处理的 SPICE 网表。
+ * @returns {{cir:string, probes:string[], notes:string[], problems:string[]}}
+ */
+export function emitSpice(topo, doc) {
+  const lines = ['* dsh-circuit-lab (generated from canvas)', '']
+  const models = []
+  const probes = []
+  const notes = []
+  const problems = []
+
+  const S = SPICE_NODE
+  const termNet = (comp, pin) => {
+    const t = topo.terminals.find((x) => x.comp === comp && x.pin === pin)
+    return t ? t.net : null
+  }
+  const num = (raw) => parseValue(raw)
+
+  // ── 二端元件 ────────────────────────────────────────────
+  for (const br of topo.branches) {
+    if (!SAFE_SPICE_ID.test(String(br.id))) {
+      problems.push(`${br.id} 的位号含非法字符（只允许字母、数字、下划线），无法写进 SPICE 网表`)
+      continue
+    }
+    const a = S(br.a)
+    const b = S(br.b)
+    const name = spiceName(br.id, br.type)
+    const val = num(br.value)
+    const need = () => {
+      if (val === null) {
+        problems.push(`${br.id} 的值「${br.value || '空'}」不是数值，ngspice 无法处理（请填 10kΩ / 5V 这类具体值）`)
+        return false
+      }
+      return true
+    }
+
+    switch (br.type) {
+      case 'R':
+      case 'C':
+      case 'L':
+        if (!need()) break
+        lines.push(`${name} ${a} ${b} ${spiceNum(val)}`)
+        break
+
+      case 'V':
+        if (!need()) break
+        // 极性已经由 refDirV 折算进 br.a/br.b：br.a 就是 + 端
+        lines.push(`${name} ${a} ${b} DC ${spiceNum(val)}`)
+        break
+
+      case 'I':
+        if (!need()) break
+        // 方向要翻：SPICE 的电流是「从 n+ 经源内部流向 n-」，
+        // 即外部电流 n- → n+。而这里 a→b 为正，所以写成 b a。
+        lines.push(`${name} ${b} ${a} DC ${spiceNum(val)}`)
+        break
+
+      case 'D': {
+        const vf = firstNumber(br.value)
+        const vfd = vf !== null && vf > 0 && vf < 5 ? vf : 0.7
+        if (vf === null) notes.push(`${br.id} 没填压降，按硅管 0.7V 建模`)
+        lines.push(`${name} ${a} ${b} MD_${br.id}`)
+        models.push(`.model MD_${br.id} D(Is=${spiceNum(diodeSaturationCurrent(vfd))} N=1)`)
+        probes.push(`@${name.toLowerCase()}[id]`, `@${name.toLowerCase()}[vd]`)
+        break
+      }
+
+      case 'VCVS':
+      case 'VCCS': {
+        const ctrl = topo.branches.find((x) => x.id === (br.props && br.props.ctrl))
+        if (!ctrl) {
+          problems.push(`${br.id} 没有指定控制量（props.ctrl），spice 无法建方程`)
+          break
+        }
+        const gainRaw = br.props && br.props.gain !== undefined && br.props.gain !== ''
+          ? br.props.gain : br.value
+        const gain = num(gainRaw)
+        if (gain === null) {
+          problems.push(`${br.id} 的增益「${gainRaw || '空'}」不是数值`)
+          break
+        }
+        lines.push(`${name} ${a} ${b} ${S(ctrl.a)} ${S(ctrl.b)} ${spiceNum(gain)}`)
+        break
+      }
+
+      case 'CCVS':
+      case 'CCCS': {
+        const ctrl = topo.branches.find((x) => x.id === (br.props && br.props.ctrl))
+        if (!ctrl) {
+          problems.push(`${br.id} 没有指定控制量（props.ctrl）`)
+          break
+        }
+        if (ctrl.type !== 'V') {
+          problems.push(`${br.id} 的流控量取自 ${ctrl.id}（不是电压源），SPICE 需额外插 0V 采样源，暂不支持`)
+          break
+        }
+        const gainRaw = br.props && br.props.gain !== undefined && br.props.gain !== ''
+          ? br.props.gain : br.value
+        const gain = num(gainRaw)
+        if (gain === null) {
+          problems.push(`${br.id} 的增益「${gainRaw || '空'}」不是数值`)
+          break
+        }
+        lines.push(`${name} ${a} ${b} ${spiceName(ctrl.id, ctrl.type)} ${spiceNum(gain)}`)
+        break
+      }
+
+      case 'SW': {
+        const closed = /闭合|导通|合|on|close|^1$/i.test(String(br.value || '').trim())
+        lines.push(`RSW_${br.id} ${a} ${b} ${closed ? '1e-3' : '1e9'}`)
+        notes.push(`${br.id}（开关）按欧姆近似：${closed ? '闭合 1mΩ' : '断开 1GΩ'}`)
+        break
+      }
+
+      default:
+        problems.push(`${br.id} 的类型 ${br.type} 没有 SPICE 等价物`)
+    }
+  }
+
+  // ── 三端器件：三极管 / MOS / 运放 ───────────────────────
+  for (const comp of doc.components || []) {
+    if (!comp || !comp.type) continue
+    if (['NPN', 'PNP', 'NMOS', 'PMOS', 'OP'].includes(comp.type) && !SAFE_SPICE_ID.test(String(comp.id))) {
+      problems.push(`${comp.id} 的位号含非法字符（只允许字母、数字、下划线），无法写进 SPICE 网表`)
+      continue
+    }
+
+    if (comp.type === 'NPN' || comp.type === 'PNP') {
+      const c = termNet(comp.id, 'C')
+      const b = termNet(comp.id, 'B')
+      const e = termNet(comp.id, 'E')
+      if (!c || !b || !e) {
+        problems.push(`${comp.id} 有引脚未连接，无法仿真`)
+        continue
+      }
+      const rawGain = comp.props && comp.props.gain !== undefined && comp.props.gain !== ''
+        ? comp.props.gain : comp.value
+      const beta = num(rawGain)
+      const bf = beta !== null && beta > 0 ? beta : 100
+      if (beta === null) notes.push(`${comp.id} 没填 β，按 100 建模`)
+      const name = spiceName(comp.id, comp.type)
+      // SPICE 的 BJT 节点顺序固定是 C B E
+      lines.push(`${name} ${S(c)} ${S(b)} ${S(e)} MQ_${comp.id}`)
+      models.push(`.model MQ_${comp.id} ${comp.type} (BF=${spiceNum(bf)} IS=${spiceNum(1.73e-15)})`)
+      const n = name.toLowerCase()
+      probes.push(`@${n}[ic]`, `@${n}[ib]`, `@${n}[vbe]`, `@${n}[vbc]`)
+      continue
+    }
+
+    if (comp.type === 'NMOS' || comp.type === 'PMOS') {
+      const d = termNet(comp.id, 'D')
+      const g = termNet(comp.id, 'G')
+      const s = termNet(comp.id, 'S')
+      if (!d || !g || !s) {
+        problems.push(`${comp.id} 有引脚未连接，无法仿真`)
+        continue
+      }
+      const rawVth = comp.props && comp.props.vth !== undefined && comp.props.vth !== ''
+        ? comp.props.vth : comp.value
+      const vthRaw = firstNumber(rawVth)
+      const vth = vthRaw === null ? (comp.type === 'PMOS' ? -2 : 2) : vthRaw
+      if (vthRaw === null) notes.push(`${comp.id} 没填 Vth，按 ${vth}V 建模`)
+      const rawKp = comp.props && comp.props.kp !== undefined && comp.props.kp !== ''
+        ? comp.props.kp : null
+      const kp = num(rawKp)
+      if (kp === null) notes.push(`${comp.id} 没填跨导系数 KP，按 ${DEFAULT_MOS_KP} A/V² 建模`)
+      const name = spiceName(comp.id, comp.type)
+      // SPICE 的 MOS 节点顺序固定是 D G S B；画布没有衬底引脚，衬底接源极
+      lines.push(`${name} ${S(d)} ${S(g)} ${S(s)} ${S(s)} MM_${comp.id}`)
+      models.push(`.model MM_${comp.id} ${comp.type} (VTO=${spiceNum(vth)} KP=${spiceNum(kp === null ? DEFAULT_MOS_KP : kp)})`)
+      const n = name.toLowerCase()
+      probes.push(`@${n}[id]`, `@${n}[vgs]`, `@${n}[vds]`, `@${n}[vbs]`)
+      continue
+    }
+
+    if (comp.type === 'OP') {
+      const out = termNet(comp.id, 'out')
+      const plus = termNet(comp.id, '+')
+      const minus = termNet(comp.id, '-')
+      if (!out || !plus || !minus) {
+        problems.push(`${comp.id} 有引脚未连接，无法仿真`)
+        continue
+      }
+      lines.push(`E${comp.id} ${S(out)} 0 ${S(plus)} ${S(minus)} 1e6`)
+      notes.push(`${comp.id}（理想运放）用 1e6 增益的压控电压源近似；输出对地求值`)
+    }
+  }
+
+  // ── 变压器：互感近似 ────────────────────────────────────
+  for (const tr of topo.transformers || []) {
+    const k = parseRatio(tr.ratio)
+    if (k === null) {
+      problems.push(`${tr.id} 匝比「${tr.ratio || ''}」无法解析，请填成 n1:n2`)
+      continue
+    }
+    // 同名端在 s1 侧时正接；异侧时把次级两端对调
+    const opposite = tr.comp && tr.comp.props && tr.comp.props.dot === 'opposite'
+    const sA = S(opposite ? tr.s2 : tr.s1)
+    const sB = S(opposite ? tr.s1 : tr.s2)
+    lines.push(`LT_${tr.id}_p ${S(tr.p1)} ${S(tr.p2)} 1`)
+    lines.push(`LT_${tr.id}_s ${sA} ${sB} ${spiceNum(k * k)}`)
+    lines.push(`K${tr.id} LT_${tr.id}_p LT_${tr.id}_s 1`)
+    notes.push(`${tr.id}（变压器）用 1H 励磁电感的互感近似，励磁电流不为零`)
+  }
+
+  if (problems.length) {
+    return { cir: '', probes: [], notes, problems }
+  }
+
+  lines.push('')
+  lines.push(...models)
+  lines.push('')
+  lines.push('.control')
+  lines.push('op')
+  lines.push('print all')
+  for (const p of probes) lines.push(`print ${p}`)
+  lines.push('.endc')
+  lines.push('.end')
+
+  return { cir: lines.join('\n'), probes, notes, problems }
+}
+
+/* ── 工作状态判定 ─────────────────────────────────────────── */
+
+/** 拓扑里有没有需要迭代的非线性器件 */
+const NONLINEAR_TYPES = new Set(['D', 'NPN', 'PNP', 'NMOS', 'PMOS'])
+
+export function hasNonlinear(topo) {
+  if (!topo) return false
+  return (topo.branches || []).some((b) => NONLINEAR_TYPES.has(b.type)) ||
+    (topo.terminals || []).some((t) => NONLINEAR_TYPES.has(t.type))
+}
+
+/** 工程记法：0.00376 -> 3.76m */
+function si(v, unit = '') {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—'
+  const a = Math.abs(v)
+  if (a === 0) return `0${unit}`
+  const scales = [[1e9, 'G'], [1e6, 'M'], [1e3, 'k'], [1, ''], [1e-3, 'm'], [1e-6, 'μ'], [1e-9, 'n'], [1e-12, 'p']]
+  for (const [s, p] of scales) {
+    if (a >= s) return `${parseFloat((v / s).toPrecision(4))}${p}${unit}`
+  }
+  return `${v.toExponential(3)}${unit}`
+}
+
+/**
+ * 把 ngspice 的器件参数翻成「工作区」结论。
+ *
+ * 这里只做判据，不做重新求解：数值来自 ngspice 的 .op，判据是器件模型的边界条件。
+ * 每条都带上依据的数值，方便人复核 —— 结论错了要能一眼看出是哪条判据错了。
+ *
+ * @param {object} doc      画布文档（取 Vth / β 等参数）
+ * @param {object} devices  ngspice 解析出的器件量，key 已小写
+ */
+export function describeOperatingPoints(doc, devices) {
+  const out = []
+  const devs = devices || {}
+
+  for (const comp of doc.components || []) {
+    if (!comp || !NONLINEAR_TYPES.has(comp.type)) continue
+    const d = devs[String(comp.id).toLowerCase()]
+    if (!d) continue
+
+    if (comp.type === 'D') {
+      const id = d.id ?? 0
+      const vd = d.vd ?? null
+      const on = Math.abs(id) > 1e-9
+      out.push({
+        id: comp.id,
+        type: 'D',
+        state: on ? '导通' : '截止',
+        detail: `v_D=${si(vd, 'V')}，i_D=${si(id, 'A')}`,
+        basis: on ? 'i_D > 0，正向导通' : 'i_D ≈ 0，反向截止',
+      })
+      continue
+    }
+
+    if (comp.type === 'NPN' || comp.type === 'PNP') {
+      const pnp = comp.type === 'PNP'
+      const ic = d.ic ?? null
+      const ib = d.ib ?? null
+      const vbe = d.vbe ?? null
+      const vbc = d.vbc ?? null
+      // PNP 的电流与电压极性整体取反后再用同一套判据
+      const s = pnp ? -1 : 1
+      const icA = ic === null ? null : ic * s
+      const ibA = ib === null ? null : ib * s
+      const vbeA = vbe === null ? null : vbe * s
+      const vbcA = vbc === null ? null : vbc * s
+
+      let state
+      let basis
+      if (icA !== null && ibA !== null && Math.abs(icA) < 1e-12 && Math.abs(ibA) < 1e-12) {
+        state = '截止'
+        basis = 'i_B ≈ 0 且 i_C ≈ 0，两个结都未正偏'
+      } else if (vbcA !== null && vbcA > 0) {
+        state = '饱和'
+        basis = 'v_BC > 0，集电结正偏'
+      } else {
+        state = '放大区'
+        basis = 'v_BE > 0 且 v_BC < 0，发射结正偏、集电结反偏'
+      }
+      const beta = icA !== null && ibA && Math.abs(ibA) > 1e-15 ? icA / ibA : null
+      out.push({
+        id: comp.id,
+        type: comp.type,
+        state,
+        detail: `v_BE=${si(vbe, 'V')}，v_BC=${si(vbc, 'V')}，i_C=${si(ic, 'A')}，i_B=${si(ib, 'A')}` +
+          (beta === null ? '' : `，β=${parseFloat(beta.toPrecision(4))}`),
+        basis,
+      })
+      continue
+    }
+
+    if (comp.type === 'NMOS' || comp.type === 'PMOS') {
+      const pmos = comp.type === 'PMOS'
+      const vgs = d.vgs ?? null
+      const vds = d.vds ?? null
+      const id = d.id ?? null
+      const rawVth = comp.props && comp.props.vth !== undefined && comp.props.vth !== ''
+        ? comp.props.vth : comp.value
+      const vthNum = firstNumber(rawVth)
+      const vth = vthNum === null ? (pmos ? -2 : 2) : vthNum
+
+      const vgsA = vgs === null ? null : vgs * (pmos ? -1 : 1)
+      const vdsA = vds === null ? null : vds * (pmos ? -1 : 1)
+      const vthA = vth * (pmos ? -1 : 1)
+      const ov = vgsA === null ? null : vgsA - vthA
+
+      let state
+      let basis
+      if (ov === null || ov <= 0) {
+        state = '截止'
+        basis = `v_GS ${si(vgsA, 'V')} ≤ Vth ${si(vthA, 'V')}`
+      } else if (vdsA !== null && vdsA < ov) {
+        state = '可变电阻区'
+        basis = `v_DS ${si(vdsA, 'V')} < v_GS − Vth ${si(ov, 'V')}`
+      } else {
+        state = '饱和区'
+        basis = `v_DS ${si(vdsA, 'V')} ≥ v_GS − Vth ${si(ov, 'V')}`
+      }
+      out.push({
+        id: comp.id,
+        type: comp.type,
+        state,
+        detail: `v_GS=${si(vgs, 'V')}，v_DS=${si(vds, 'V')}，i_D=${si(id, 'A')}`,
+        basis,
+      })
+    }
+  }
+
+  return out
+}
+
 /* ── 最终提示词 ───────────────────────────────────────────── */
 
 export const DEFAULT_TEMPLATE = {
@@ -762,8 +1179,11 @@ export function renderPrompt(doc, topo, eqs, template = DEFAULT_TEMPLATE, soluti
   }
 
   if (solution && solution.ok && solution.solutions && Object.keys(solution.solutions).length) {
+    const spice = solution.engine === 'spice'
     out.push('## 求解器结果（独立校验用）')
-    out.push('下面这些量由 sympy 对上面这份网表直接求解得到，不是推导过程。请把它当作一次独立校验：')
+    out.push(spice
+      ? '下面这些量由 ngspice 对上面这份网表求直流工作点得到，不是推导过程。请把它当作一次独立校验：'
+      : '下面这些量由 sympy 对上面这份网表直接求解得到，不是推导过程。请把它当作一次独立校验：')
     out.push('- 与你的推导一致 → 可以放心采用；')
     out.push('- 不一致 → 请明确指出分歧在哪一步，并判断谁更可能对。注意求解器只会忠实地解这份网表，')
     out.push('  如果网表本身画错了，它会给出一个精确但错误的答案；这种情形下以物理判断为准。')
@@ -771,9 +1191,22 @@ export function renderPrompt(doc, topo, eqs, template = DEFAULT_TEMPLATE, soluti
     for (const [name, value] of Object.entries(solution.solutions)) {
       out.push(`- ${name} = ${value}`)
     }
+
+    // 非线性的价值有一半在「它落在哪个工作区」，只给电压电流是不够的
+    if (spice && Array.isArray(solution.operatingPoints) && solution.operatingPoints.length) {
+      out.push('')
+      out.push('器件工作状态（按器件模型边界条件判定，判据附在每行后面）：')
+      for (const p of solution.operatingPoints) {
+        out.push(`- ${p.id}（${p.type}）：${p.state}。${p.detail}；判据：${p.basis}`)
+      }
+    }
+
     if (solution.domain === 's') {
       out.push('')
       out.push('以上是拉普拉斯域（s 域）结果。若题目为正弦稳态，令 s = jω；若为直流，令 s = 0。')
+    } else if (spice) {
+      out.push('')
+      out.push('以上是直流工作点（.op）的数值解，只对数值参数成立；换一组参数要重算。')
     }
     out.push('')
   }

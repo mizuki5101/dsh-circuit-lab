@@ -6,6 +6,8 @@
  */
 
 import { apply } from '../lib/index.js'
+import { applyParameterHints } from '../web/extract.js'
+import { emitSpice, renderPrompt } from '../web/netlist.js'
 
 const routes = []
 const handlers = {}
@@ -205,6 +207,194 @@ const toolRoute = findRoute('/circuit-lab/tool')
   const vals = Object.values(sol).map(String)
   ok('自带 netlist 能解出结果', Object.keys(sol).length > 0, JSON.stringify(sol).slice(0, 120))
   ok('自带 netlist 的源值进方程', vals.some((v) => v.startsWith('3')), JSON.stringify(sol).slice(0, 120))
+}
+
+/* ── 9. 非线性：二极管自动切到 ngspice ───────────────────── */
+
+{
+  const doc = {
+    title: '二极管钳位',
+    components: [
+      { id: 'V1', type: 'V', value: '5V', x: 0, y: 0 },
+      { id: 'R1', type: 'R', value: '1k', x: 0, y: 0 },
+      { id: 'D1', type: 'D', value: '0.7V', x: 0, y: 0 },
+      { id: 'G1', type: 'GND', x: 0, y: 0 },
+    ],
+    wires: [
+      { a: { comp: 'V1', pin: '+' }, b: { comp: 'R1', pin: '1' } },
+      { a: { comp: 'V1', pin: '-' }, b: { comp: 'G1', pin: '0' } },
+      { a: { comp: 'R1', pin: '2' }, b: { comp: 'D1', pin: 'A' } },
+      { a: { comp: 'D1', pin: 'K' }, b: { comp: 'G1', pin: '0' } },
+    ],
+  }
+  await findRoute('/circuit-lab/sync').handler(fakeReq({ sessionId: 'sess-1', doc }), fakeRes())
+  await new Promise((r) => setTimeout(r, 10))
+
+  const def = registered[0]
+  const result = await def.execute({}, { agent })
+  const point = (result.operatingPoints || [])[0] || {}
+  ok('二极管电路自动走 ngspice', result.engine === 'spice', String(result.engine))
+  ok('判定二极管导通', point.state === '导通', JSON.stringify(point).slice(0, 120))
+  ok('压降落在 0.65~0.8V', parseFloat(result.solutions?.v_N2) > 0.65 && parseFloat(result.solutions?.v_N2) < 0.8,
+    String(result.solutions?.v_N2))
+  ok('返回工作区判据', /i_D > 0/.test(point.basis || ''), point.basis)
+  ok('带 SPICE 网表可核对', typeof result.spiceNetlist === 'string' && result.spiceNetlist.includes('D1'), '')
+}
+
+/* ── 10. 非线性：BJT 工作区 ─────────────────────────────── */
+
+{
+  const doc = {
+    title: '共射偏置',
+    components: [
+      { id: 'VCC', type: 'V', value: '12V', x: 0, y: 0 },
+      { id: 'RC', type: 'R', value: '3k', x: 0, y: 0 },
+      { id: 'RB', type: 'R', value: '300k', x: 0, y: 0 },
+      { id: 'Q1', type: 'NPN', value: 'β=100', x: 0, y: 0 },
+      { id: 'G1', type: 'GND', x: 0, y: 0 },
+    ],
+    wires: [
+      { a: { comp: 'VCC', pin: '+' }, b: { comp: 'RC', pin: '1' } },
+      { a: { comp: 'VCC', pin: '-' }, b: { comp: 'G1', pin: '0' } },
+      { a: { comp: 'RC', pin: '2' }, b: { comp: 'Q1', pin: 'C' } },
+      { a: { comp: 'VCC', pin: '+' }, b: { comp: 'RB', pin: '1' } },
+      { a: { comp: 'RB', pin: '2' }, b: { comp: 'Q1', pin: 'B' } },
+      { a: { comp: 'Q1', pin: 'E' }, b: { comp: 'G1', pin: '0' } },
+    ],
+  }
+  await findRoute('/circuit-lab/sync').handler(fakeReq({ sessionId: 'sess-1', doc }), fakeRes())
+  await new Promise((r) => setTimeout(r, 10))
+
+  const def = registered[0]
+  const result = await def.execute({}, { agent })
+  const q = (result.operatingPoints || []).find((p) => p.id === 'Q1') || {}
+  ok('BJT 判定为放大区', q.state === '放大区', JSON.stringify(q).slice(0, 140))
+  ok('集电极电流约 3.76mA', Math.abs(parseFloat(result.solutions?.i_Q1_C) - 0.00376) < 2e-4,
+    String(result.solutions?.i_Q1_C))
+}
+
+/* ── 11. 显式指定后端 ───────────────────────────────────── */
+
+{
+  const def = registered[0]
+  const result = await def.execute({
+    engine: 'spice',
+    netlist: {
+      nodes: ['A', 'B'],
+      ground: 'GND',
+      branches: [
+        { id: 'V1', type: 'V', value: '5', a: 'A', b: 'GND' },
+        { id: 'R1', type: 'R', value: '10k', a: 'A', b: 'B' },
+        { id: 'R2', type: 'R', value: '10k', a: 'B', b: 'GND' },
+      ],
+    },
+  }, { agent })
+  ok('强制 spice 能解纯线性电路', Math.abs(parseFloat(result.solutions?.v_N2) - 2.5) < 1e-6,
+    String(result.solutions?.v_N2))
+}
+
+/* ── 12. 参数不是数值时如实报错，不猜 ───────────────────── */
+
+{
+  const def = registered[0]
+  const result = await def.execute({
+    netlist: {
+      nodes: ['A', 'B'],
+      ground: 'GND',
+      branches: [
+        { id: 'V1', type: 'V', value: '5', a: 'A', b: 'GND' },
+        { id: 'R1', type: 'R', value: 'R', a: 'A', b: 'B' },
+        { id: 'D1', type: 'D', value: '0.7', a: 'B', b: 'GND' },
+      ],
+    },
+  }, { agent })
+  ok('符号参数不静默通过', /不是数值/.test(result.error || ''), String(result.error).slice(0, 100))
+}
+
+/* ── 13. 题干参数回填（A+B 的纯函数部分）────────────────── */
+
+{
+  const comps = [
+    { id: 'R1', type: 'R', value: '' },          // 图上空白
+    { id: 'R2', type: 'R', value: 'R' },         // 符号题，只有类型字母
+    { id: 'Q1', type: 'NPN', value: 'β=100' },   // 图上已经标了
+    { id: 'D1', type: 'D', value: '' },
+  ]
+  const notes = applyParameterHints(comps, {
+    values: { R1: '10kΩ', R2: '4.7kΩ', Q1: 'β=50', D1: '0.3V', X9: '1k' },
+    notes: ['题干「所有电阻均为 10kΩ」是按整体推断的'],
+  })
+  ok('空值按题干补齐', comps[0].value === '10kΩ', comps[0].value)
+  ok('符号占位也补齐', comps[1].value === '4.7kΩ', comps[1].value)
+  ok('图上标注不被覆盖', comps[2].value === 'β=100', comps[2].value)
+  ok('冲突写进 notes', notes.some((n) => /Q1/.test(n) && /请核对/.test(n)), String(notes))
+  ok('不存在的位号被拒绝', notes.some((n) => /X9/.test(n)), '')
+  ok('透传模型自己的说明', notes.some((n) => /所有电阻/.test(n)), '')
+}
+
+/* ── 14. 画布「仿真求解」按钮走这个路由 ─────────────────── */
+
+{
+  ok('注册了 sim 路由', !!findRoute('/circuit-lab/sim'))
+
+  const doc = {
+    title: '二极管钳位',
+    components: [
+      { id: 'V1', type: 'V', value: '5V', x: 0, y: 0 },
+      { id: 'R1', type: 'R', value: '1k', x: 0, y: 0 },
+      { id: 'D1', type: 'D', value: '0.7V', x: 0, y: 0 },
+      { id: 'G1', type: 'GND', x: 0, y: 0 },
+    ],
+    wires: [
+      { a: { comp: 'V1', pin: '+' }, b: { comp: 'R1', pin: '1' } },
+      { a: { comp: 'V1', pin: '-' }, b: { comp: 'G1', pin: '0' } },
+      { a: { comp: 'R1', pin: '2' }, b: { comp: 'D1', pin: 'A' } },
+      { a: { comp: 'D1', pin: 'K' }, b: { comp: 'G1', pin: '0' } },
+    ],
+  }
+  const res = fakeRes()
+  await findRoute('/circuit-lab/sim').handler(fakeReq({ doc }), res)
+  const data = JSON.parse(res.body)
+  ok('sim 返回 spice 结果', data.ok === true && data.engine === 'spice', res.body.slice(0, 120))
+  ok('sim 带工作状态', (data.operatingPoints || [])[0]?.state === '导通', JSON.stringify(data.operatingPoints || []).slice(0, 120))
+
+  // 缺 doc 要 400，不能悄悄去跑一个空电路
+  const bad = fakeRes()
+  await findRoute('/circuit-lab/sim').handler(fakeReq({}), bad)
+  ok('缺 doc 返回 400', bad.status === 400, String(bad.status))
+}
+
+/* ── 15. 网表注入防护 ───────────────────────────────────── */
+
+{
+  const plan = emitSpice(
+    {
+      branches: [{ id: 'R1\n.shell calc', type: 'R', value: '1k', a: 'N1', b: 'GND' }],
+      terminals: [],
+      transformers: [],
+    },
+    { components: [] },
+  )
+  ok('位号含换行被拒绝', plan.problems.length > 0 && /非法字符/.test(plan.problems[0]), String(plan.problems))
+  ok('被拒时不出网表', plan.cir === '', plan.cir.slice(0, 40))
+}
+
+/* ── 16. 提示词里要带上器件工作状态 ─────────────────────── */
+
+{
+  const topo = {
+    stats: { nodeCount: 2, branchCount: 1, independentLoops: 0, transformerCount: 0 },
+    nets: [], branches: [], terminals: [], transformers: [], warnings: [],
+  }
+  const text = renderPrompt({ title: '', components: [], wires: [] }, topo, null, null, {
+    ok: true,
+    engine: 'spice',
+    domain: 'dc',
+    solutions: { v_N1: '0.738' },
+    operatingPoints: [{ id: 'D1', type: 'D', state: '导通', detail: 'v_D=737.9mV', basis: 'i_D > 0' }],
+  })
+  ok('提示词注明来自 ngspice', /由 ngspice 对上面这份网表求直流工作点/.test(text), '')
+  ok('提示词带工作状态与判据', /D1（D）：导通/.test(text) && /判据：i_D > 0/.test(text), text.slice(-260))
 }
 
 console.log(`\n${fail === 0 ? '全部通过' : '有失败项'}：${pass} 通过 / ${fail} 失败`)

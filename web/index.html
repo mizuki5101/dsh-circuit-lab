@@ -386,7 +386,8 @@
 
 <header>
   <div class="brand">电路题 <em>→</em> 提示词</div>
-  <input id="title-input" placeholder="题干（可手填，也可由 AI 转录后修改）">
+  <input id="title-input" placeholder="题干（可先贴入，提取时按位号对照参数）"
+         title="提取前可以先在这里贴题目文字。AI 会先把图上标的参数照抄，再单独从这段文字里找「已知 β=100」「R1=10kΩ」这类没标在图上、但题干给了的参数，只补空着的元件，不覆盖图上已有的标注。">
   <label class="btn" for="btn-upload">上传图片</label>
   <input type="file" id="btn-upload" accept="image/*" hidden>
   <button class="btn primary" id="btn-extract">AI 提取</button>

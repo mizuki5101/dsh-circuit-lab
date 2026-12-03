@@ -51,6 +51,6 @@
     }
   },
   "scripts": {
-    "test": "node --check lib/index.js && node --check lib/client.js"
+    "test": "node --check lib/index.js && node --check lib/client.js && node --check web/netlist.js && node --check web/extract.js && node --check web/app.js && node --check solver/spice.mjs && node test/extract-mock.mjs"
   }
 }

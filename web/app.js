@@ -3,9 +3,10 @@
  */
 
 import { SYMBOLS, PALETTE, GRID, snap, pinWorld, allPins, bounds } from './symbols.js'
-import { build, renderNetlist, renderPrompt, collectEquations } from './netlist.js'
+import { build, renderNetlist, renderPrompt, collectEquations, hasNonlinear } from './netlist.js'
 import {
-  extractFromImage, normalizeExtraction, probeEndpoint,
+  extractFromImage, extractParameters, applyParameterHints,
+  normalizeExtraction, probeEndpoint,
   DEFAULT_ENDPOINT, DEFAULT_MODEL,
 } from './extract.js'
 
@@ -1193,6 +1194,11 @@ function renderOutput() {
     ? topo.warnings.map((w) => `<li>${esc(w)}</li>`).join('')
     : ''
 
+  // 按钮名跟着后端走：含非线性器件时点它跑的是 ngspice，不叫「符号求解」了
+  if (topo && !empty) {
+    el.btnSolve.textContent = hasNonlinear(topo) ? '仿真求解' : '符号求解'
+  }
+
   syncToHost()
 }
 
@@ -1790,16 +1796,50 @@ async function runExtract() {
   el.btnExtract.disabled = true
   setStatus(`正在用 ${state.settings.model} 提取元件…`, 'busy')
 
+  // 顶栏手填的题干：先交给模型做参数对照；提取完也不会被 AI 转录覆盖掉
+  const userTitle = String($('#title-input').value || '').trim()
+
   try {
     const sent = await downscaleDataUrl(state.bg.url)
     const result = await extractFromImage({
       imageDataUrl: sent,
+      problemText: userTitle,
       endpoint: state.settings.endpoint,
       model: state.settings.model,
       apiKey: state.settings.apiKey,
     })
-    applyExtraction(result)
-    setStatus(`提取完成：${result.components.length} 个元件、${result.wires.length} 条导线`, 'ok')
+
+    // 第二遍只看文字：题干里「已知 β=100」这类信息，看图那一遍不会往元件上对
+    const evidence = [userTitle, result.title].filter(Boolean).join('\n')
+    let paramNotes = []
+    if (evidence) {
+      setStatus('正在按题干核对元件参数…', 'busy')
+      try {
+        const hints = await extractParameters({
+          problemText: evidence,
+          components: result.components,
+          endpoint: state.settings.endpoint,
+          model: state.settings.model,
+          apiKey: state.settings.apiKey,
+        })
+        paramNotes = applyParameterHints(result.components, hints)
+      } catch (error) {
+        // 这一步失败不该让整次提取作废 —— 元件表已经拿到了
+        const why = String(error && error.message ? error.message : error).split('\n')[0]
+        paramNotes = ['按题干核对参数没跑通：' + why]
+      }
+    }
+
+    result.notes = [...(result.notes || []), ...paramNotes]
+    applyExtraction(result, userTitle)
+
+    const conflict = paramNotes.some((n) => /请核对/.test(n))
+    setStatus(
+      paramNotes.length
+        ? `提取完成：${result.components.length} 个元件、${result.wires.length} 条导线，${paramNotes.length} 处参数说明`
+        : `提取完成：${result.components.length} 个元件、${result.wires.length} 条导线`,
+      conflict ? 'warn' : 'ok',
+    )
   } catch (error) {
     setStatus(String(error && error.message ? error.message : error).split('\n')[0], 'error')
     if (error && error.cause) {
@@ -1810,7 +1850,7 @@ async function runExtract() {
   }
 }
 
-function applyExtraction(result) {
+function applyExtraction(result, userTitle = '') {
   const bg = state.bg
   const region = bg.url
     ? { x: bg.x, y: bg.y, w: bg.w, h: bg.h }
@@ -1822,8 +1862,15 @@ function applyExtraction(result) {
     y: snap(region.y + c.y * region.h),
   }))
 
+  // 手填的题干优先；AI 转录的若更完整（包含手填内容）就用 AI 那份，否则拼在一起
+  const mine = String(userTitle || '').trim()
+  const ai = String(result.title || '').trim()
+  let title = ai || mine
+  if (mine && ai && !ai.includes(mine) && !mine.includes(ai)) title = `${mine}\n${ai}`
+  else if (mine) title = mine
+
   state.doc = {
-    title: result.title || state.doc.title,
+    title,
     components,
     wires: result.wires,
     notes: [...(result.uncertain || []), ...(result.notes || [])],
@@ -1842,7 +1889,12 @@ function applyExtraction(result) {
 
 async function runSolve() {
   if (state.doc.components.length === 0) { setStatus('画布是空的', 'warn'); return }
+
   const { topo, eqs } = build(state.doc)
+
+  // 含非线性器件时 sympy 只能列线性方程，解出来是欠定的 —— 直接换通道
+  if (hasNonlinear(topo)) { await runSpiceSolve(); return }
+
   const { equations, unknowns, substitutions } = collectEquations(topo, eqs)
 
   if (!equations.length || !unknowns.length) {
@@ -1875,6 +1927,48 @@ async function runSolve() {
   } catch (error) {
     state.solution = null
     setStatus('求解请求失败：' + (error && error.message ? error.message : error), 'error')
+    renderOutput()
+  } finally {
+    el.btnSolve.disabled = false
+  }
+}
+
+/**
+ * 非线性电路走 ngspice 直流工作点。
+ *
+ * 送的是整份画布文档，不是现成的 SPICE 网表：网表由宿主用 emitSpice 统一生成，
+ * 浏览器这边不拼指令 —— 否则这个入口就等于「任一网页都能让本机执行 SPICE 指令」。
+ */
+async function runSpiceSolve() {
+  if (!state.host.embedded) {
+    setStatus('非线性电路要插件宿主提供 ngspice 通道，独立原型里不支持', 'warn')
+    return
+  }
+
+  el.btnSolve.disabled = true
+  setStatus('仿真中：ngspice 直流工作点…', 'busy')
+
+  try {
+    const res = await fetch('/circuit-lab/sim', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ doc: state.doc }),
+    })
+    const data = await res.json()
+    if (!res.ok || data.ok === false) {
+      state.solution = null
+      renderOutput()
+      setStatus('仿真失败：' + (data.error || `HTTP ${res.status}`), 'error')
+      return
+    }
+    state.solution = data
+    const n = Object.keys(data.solutions || {}).length
+    const states = (data.operatingPoints || []).map((p) => `${p.id} ${p.state}`).join('、')
+    setStatus(`仿真完成：${n} 个量${states ? '；' + states : ''}`, 'ok')
+    renderOutput()
+  } catch (error) {
+    state.solution = null
+    setStatus('仿真请求失败：' + (error && error.message ? error.message : error), 'error')
     renderOutput()
   } finally {
     el.btnSolve.disabled = false

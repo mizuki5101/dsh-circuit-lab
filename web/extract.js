@@ -41,6 +41,11 @@ JSON 结构：
 - value 只填图上真实写出的数字与单位（如 "10kΩ"、"5V"、"100μF"），原样照抄
 - 有些题整道都是用符号表示的（画的是 R、C、L 三个字母而不是具体数值），这时 value 就照抄 "R"、"C"、"L" 这些符号，它们本身就是参数
 - 只有当元件旁完全空白、什么字都没有时，value 才填 "" 
+- **如果用户额外提供了「题干文字」，题干里写明的参数也要填进对应元件**，即使图上没标：
+  题干写「R1=10kΩ」而图上 R1 旁空白 → value 填 "10kΩ"；
+  题干写「β=100」→ 对应三极管的 value 填 "β=100"；
+  题干写「二极管为硅管」→ 对应二极管 value 填 "0.7V"（这是按器件类型推断，必须写进 uncertain 说明）
+- 图上标注与题干冲突时，value 保持图上标注，并把冲突写进 uncertain，不要自己选一个
 - 判断独立源的方向：符号是圆圈里带 "+/-" 的是电压源（V）；带箭头的是电流源（I）
 - gain 只在受控源（VCVS/CCVS/VCCS/CCCS）里填系数，形如 "3" 或 "2kΩ"；其他元件留空
 - 受控源还要加一个 "ctrl" 字段，填控制量所在元件的位号，例如 "R2"
@@ -260,6 +265,7 @@ function parseRef(text) {
 export async function extractFromImage(options) {
   const {
     imageDataUrl,
+    problemText = '',
     endpoint = DEFAULT_ENDPOINT,
     model = DEFAULT_MODEL,
     apiKey = '',
@@ -267,6 +273,11 @@ export async function extractFromImage(options) {
   } = options || {}
 
   if (!imageDataUrl) throw new Error('没有图片')
+
+  const promptText = String(problemText || '').trim()
+  const userText = promptText
+    ? `${USER_PROMPT}\n\n题干文字（用户提供的，请按规则把其中写明的参数对应到元件上）：\n${promptText}`
+    : USER_PROMPT
 
   const base = String(endpoint).replace(/\/+$/, '')
   const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`
@@ -291,7 +302,7 @@ export async function extractFromImage(options) {
           {
             role: 'user',
             content: [
-              { type: 'text', text: USER_PROMPT },
+              { type: 'text', text: userText },
               { type: 'image_url', image_url: { url: imageDataUrl } },
             ],
           },
@@ -351,6 +362,164 @@ export async function extractFromImage(options) {
   }
 
   return normalizeExtraction(parsed)
+}
+
+/* ── 参数二次抽取（B）────────────────────────────────────── */
+
+/**
+ * 为什么要有第二遍：
+ * 视觉模型看图时只认「图上印着的字」，题干里「已知 β=100」「硅管」这类信息
+ * 它看得见但不往元件上对。第二遍只给文字、不给图，任务收窄成「按位号找参数」，
+ * 比在图片 prompt 里堆规则可靠。
+ *
+ * 它不改图上的标注：冲突只报告，不替人做主 —— 与项目整体口径一致。
+ */
+
+const TYPE_LABEL = {
+  R: '电阻', C: '电容', L: '电感', V: '电压源', I: '电流源',
+  VCVS: '压控电压源', CCVS: '流控电压源', VCCS: '压控电流源', CCCS: '流控电流源',
+  SW: '开关', D: '二极管', OP: '运放', NPN: 'NPN三极管', PNP: 'PNP三极管',
+  NMOS: 'NMOS', PMOS: 'PMOS', GND: '接地', TRANSFORMER: '变压器',
+}
+
+const PARAM_SYSTEM_PROMPT = `你只做一件事：从题干文字里找出明确写出的元件参数，按位号列成 JSON。
+
+只输出一个 JSON 对象，不要解释、不要用 markdown 代码块包裹：
+{"values": {"R1": "10kΩ", "Q1": "β=100"}, "notes": ["拿不准或属于推断的地方"]}
+
+规则：
+- 只报题干里明确写了、或能直接读出的参数。不推算、不要用器件默认值
+  （比如题干没提压降，就不要给二极管填 0.7V；题干没提 β，就不要填 100）
+- 位号只能来自用户给出的清单，不许新建
+- 题干说「所有电阻均为 10kΩ」这类笼统说法 → 给清单里每个同类元件都填上，并在 notes 写明是按「所有」推的
+- 题干提到某个参数但清单里没有对应位号 → 不要编位号，写进 notes
+- 题干完全没提任何参数 → {"values": {}, "notes": []}`
+
+/** 参数比较用的归一化：空格、Ω/ohm、μ/u、β= 前缀 */
+const normalizeParam = (s) => String(s)
+  .replace(/\s+/g, '')
+  .replace(/Ω|ohms?/gi, 'Ω')
+  .replace(/[µu]/g, 'μ')
+  .replace(/^(?:β|beta)=/i, '')
+  .toUpperCase()
+
+/**
+ * 把二次抽取的结果回填到元件表。
+ *
+ * 只填「空值」和「只有类型字母」的元件（符号题画的是 R/C/L，本身不是数值）；
+ * 图上已经标了值的，一律保留，冲突只写进 notes。宁可少填，不覆盖人已经确认过的东西。
+ *
+ * @param {Array} components 元件数组，会被就地修改
+ * @param {{values?:object, notes?:string[]}} hints
+ * @returns {string[]} 需要用户确认的说明
+ */
+export function applyParameterHints(components, hints) {
+  const notes = []
+  const byId = new Map((components || []).map((c) => [c.id, c]))
+  const values = (hints && hints.values) || {}
+
+  for (const [rawId, rawValue] of Object.entries(values)) {
+    const id = String(rawId || '').trim()
+    const value = String(rawValue === undefined || rawValue === null ? '' : rawValue).trim()
+    if (!id || !value) continue
+
+    const comp = byId.get(id)
+    if (!comp) {
+      notes.push(`题干提到 ${id} 的参数，但元件表里没有这个位号，已忽略`)
+      continue
+    }
+
+    const current = String(comp.value || '').trim()
+    const placeholder = current === '' || current === SYMBOLS_SHORT[comp.type]
+    if (placeholder) {
+      comp.value = value
+      notes.push(`${id} 按题干补参数：${value}`)
+      continue
+    }
+    if (normalizeParam(current) !== normalizeParam(value)) {
+      notes.push(`${id} 图上写「${current}」、题干写「${value}」，保留图上标注，请核对`)
+    }
+  }
+
+  for (const n of (hints && hints.notes) || []) notes.push(String(n))
+  return notes
+}
+
+/** 调一次 chat/complete 并解析出 JSON，比 extractFromImage 那套简单：这里只要小输出 */
+async function chatJson({ endpoint, model, apiKey, signal, messages, maxTokens = 800 }) {
+  const base = String(endpoint || DEFAULT_ENDPOINT).replace(/\/+$/, '')
+  const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`
+  const headers = { 'Content-Type': 'application/json' }
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers,
+    signal,
+    body: JSON.stringify({
+      model: model || DEFAULT_MODEL,
+      temperature: 0,
+      max_tokens: maxTokens,
+      chat_template_kwargs: { enable_thinking: false },
+      messages,
+    }),
+  })
+
+  const text = await response.text()
+  if (!response.ok) throw new Error(`参数核对返回 HTTP ${response.status}：${text.slice(0, 200)}`)
+
+  let payload
+  try {
+    payload = JSON.parse(text)
+  } catch {
+    throw new Error(`参数核对端点返回的不是 JSON：${text.slice(0, 160)}`)
+  }
+  const content = payload?.choices?.[0]?.message?.content
+  const flat = Array.isArray(content)
+    ? content.map((p) => (typeof p === 'string' ? p : p.text || '')).join('')
+    : content
+  if (!flat || !String(flat).trim()) throw new Error('参数核对返回空内容')
+
+  return JSON.parse(stripJsonFence(flat))
+}
+
+/**
+ * 从题干文字里抽参数。没有题干、或没有元件时直接返回空，不发请求。
+ * @returns {Promise<{values:object, notes:string[]}>}
+ */
+export async function extractParameters(options) {
+  const {
+    problemText,
+    components = [],
+    endpoint = DEFAULT_ENDPOINT,
+    model = DEFAULT_MODEL,
+    apiKey = '',
+    signal,
+  } = options || {}
+
+  const text = String(problemText || '').trim()
+  const solid = components.filter((c) => c && c.id && !['GND', 'JUNC', 'WP'].includes(c.type))
+  if (!text || !solid.length) return { values: {}, notes: [] }
+
+  const list = solid
+    .map((c) => `- ${c.id}｜${TYPE_LABEL[c.type] || c.type}｜图上标注：${String(c.value || '').trim() || '（空）'}`)
+    .join('\n')
+
+  const parsed = await chatJson({
+    endpoint,
+    model,
+    apiKey,
+    signal,
+    messages: [
+      { role: 'system', content: PARAM_SYSTEM_PROMPT },
+      { role: 'user', content: `题干文字：\n${text}\n\n元件清单：\n${list}\n\n请输出 JSON。` },
+    ],
+  })
+
+  return {
+    values: parsed && typeof parsed.values === 'object' && parsed.values ? parsed.values : {},
+    notes: Array.isArray(parsed && parsed.notes) ? parsed.notes.map(String) : [],
+  }
 }
 
 /** 探测端点是否在线 */
