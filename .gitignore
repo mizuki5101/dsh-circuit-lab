@@ -1,5 +1,6 @@
 node_modules/
 *.tgz
+*.tgz.bak-*
 package.json.bak-*
 
 # 本地调试交接记录，不对外
