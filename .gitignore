@@ -11,3 +11,7 @@ Thumbs.db
 
 # 调试期间的整份备份（与正式文件相同，不入库）
 lib/*.full.js
+
+# 临时探测目录
+.probe/
+.spice-test/
