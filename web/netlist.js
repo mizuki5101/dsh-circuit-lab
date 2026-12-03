@@ -717,16 +717,100 @@ function diodeSaturationCurrent(vf) {
 /** 画布没给 MOS 的跨导系数，用 mA/V² 量级的默认值，并写进 notes */
 const DEFAULT_MOS_KP = 1e-3
 
+/** 时间/频率参数允许直接写 "10u" 这种工程记法 */
+const numOf = (raw) => parseValue(raw)
+
+/**
+ * 校验并规整分析参数。
+ * 参数不全就直接报错 —— 不猜步长、不猜扫频范围，猜出来的曲线比没有更误导。
+ */
+function buildAnalysisSpec(analysis, options, problems) {
+  if (analysis === 'op') return { kind: 'op' }
+
+  if (analysis === 'dc') {
+    const s = (options && options.sweep) || {}
+    const source = String(s.source || '').trim()
+    if (!source) {
+      problems.push('直流扫描要指定 sweep.source，例如 {"sweep":{"source":"V1","start":0,"stop":5,"step":0.1}}')
+      return null
+    }
+    const start = numOf(s.start)
+    const stop = numOf(s.stop)
+    const step = numOf(s.step)
+    if (start === null || stop === null || step === null) {
+      problems.push('sweep 的 start / stop / step 都要是数值')
+      return null
+    }
+    if (step === 0) { problems.push('sweep.step 不能为 0'); return null }
+    const count = Math.abs((stop - start) / step)
+    if (count > 20000) { problems.push(`扫描点数过多（${Math.round(count)}），请放大步长`); return null }
+    return { kind: 'dc', source, start, stop, step }
+  }
+
+  if (analysis === 'tran') {
+    const t = (options && options.tran) || {}
+    const step = numOf(t.step)
+    const stop = numOf(t.stop)
+    if (step === null || stop === null) {
+      problems.push('瞬态要指定 tran: {"step":"10u","stop":"5m"}')
+      return null
+    }
+    if (step <= 0 || stop <= 0) { problems.push('tran.step / tran.stop 必须为正'); return null }
+    if (stop / step > 2e6) { problems.push('瞬态点数过多（stop/step > 2e6），请放大步长'); return null }
+    return { kind: 'tran', step, stop }
+  }
+
+  if (analysis === 'ac') {
+    const a = (options && options.ac) || {}
+    const start = numOf(a.start)
+    const stop = numOf(a.stop)
+    if (start === null || stop === null) {
+      problems.push('交流扫描要指定 ac: {"start":10,"stop":1e6,"points":50}')
+      return null
+    }
+    if (start <= 0 || stop <= 0) { problems.push('ac 的频率必须为正'); return null }
+    const scale = ['dec', 'oct', 'lin'].includes(String(a.kind || '').toLowerCase())
+      ? String(a.kind).toLowerCase() : 'dec'
+    const pts = numOf(a.points)
+    const points = pts === null ? 50 : Math.max(2, Math.min(1000, Math.round(pts)))
+    return { kind: 'ac', start, stop, points, scale }
+  }
+
+  problems.push(`不认识的分析类型 "${analysis}"（可选 op / dc / tran / ac）`)
+  return null
+}
+
+/** 波形类源（PULSE/SIN/...）原样写进网表，其余按直流值处理 */
+const WAVEFORM_RE = /^(PULSE|SIN|SINE|PWL|EXP|AM)\s*\(/i
+
+/** 交流源也原样写（"AC 1"），否则 .ac 分析激励为 0，整条曲线贴地 */
+const AC_SOURCE_RE = /^AC\b/i
+
+/** 所有非地节点的 SPICE 向量名，用于 wrdata */
+function nodeVectors(topo) {
+  return topo.nets
+    .filter((n) => !n.isGnd)
+    .map((n) => `v(${SPICE_NODE(n.id)})`)
+}
+
 /**
  * 把拓扑翻成一份可批处理的 SPICE 网表。
- * @returns {{cir:string, probes:string[], notes:string[], problems:string[]}}
+ * @param {{analysis?:'op'|'dc'|'tran'|'ac', sweep?:object, tran?:object, ac?:object}} options
+ * @returns {{cir:string, probes:string[], notes:string[], problems:string[],
+ *            files:string[], xName:string, analysis:string}}
  */
-export function emitSpice(topo, doc) {
+export function emitSpice(topo, doc, options = {}) {
+  const analysis = String((options && options.analysis) || 'op').toLowerCase()
   const lines = ['* dsh-circuit-lab (generated from canvas)', '']
   const models = []
   const probes = []
   const notes = []
   const problems = []
+  const files = []
+
+  // 分析参数先校验：参数不对就没必要往下翻网表
+  const spec = buildAnalysisSpec(analysis, options, problems)
+  if (!spec) return { cir: '', probes: [], notes, problems, files: [], xName: '', analysis }
 
   const S = SPICE_NODE
   const termNet = (comp, pin) => {
@@ -761,18 +845,32 @@ export function emitSpice(topo, doc) {
         lines.push(`${name} ${a} ${b} ${spiceNum(val)}`)
         break
 
-      case 'V':
+      case 'V': {
+        const rawV = String(br.value || '').trim()
+        if (WAVEFORM_RE.test(rawV) || AC_SOURCE_RE.test(rawV)) {
+          // PULSE/SIN 这类波形和 AC 激励原样交给 SPICE ——
+          // 瞬态要有变化的激励，交流分析要有非零的 AC 幅度，否则曲线是平的/贴地
+          lines.push(`${name} ${a} ${b} ${rawV.replace(/，/g, ',')}`)
+          break
+        }
         if (!need()) break
         // 极性已经由 refDirV 折算进 br.a/br.b：br.a 就是 + 端
         lines.push(`${name} ${a} ${b} DC ${spiceNum(val)}`)
         break
+      }
 
-      case 'I':
+      case 'I': {
+        const rawI = String(br.value || '').trim()
+        if (WAVEFORM_RE.test(rawI) || AC_SOURCE_RE.test(rawI)) {
+          lines.push(`${name} ${b} ${a} ${rawI.replace(/，/g, ',')}`)
+          break
+        }
         if (!need()) break
         // 方向要翻：SPICE 的电流是「从 n+ 经源内部流向 n-」，
         // 即外部电流 n- → n+。而这里 a→b 为正，所以写成 b a。
         lines.push(`${name} ${b} ${a} DC ${spiceNum(val)}`)
         break
+      }
 
       case 'D': {
         const vf = firstNumber(br.value)
@@ -927,21 +1025,59 @@ export function emitSpice(topo, doc) {
     notes.push(`${tr.id}（变压器）用 1H 励磁电感的互感近似，励磁电流不为零`)
   }
 
-  if (problems.length) {
-    return { cir: '', probes: [], notes, problems }
+  const abort = (message) => {
+    problems.push(message)
+    return { cir: '', probes: [], notes, problems, files: [], vectors: [], xName: '', analysis }
   }
+
+  if (problems.length) return abort('（元件参数有问题，见上）')
 
   lines.push('')
   lines.push(...models)
   lines.push('')
+
+  let xName = ''
+  const vectors = []
   lines.push('.control')
-  lines.push('op')
-  lines.push('print all')
-  for (const p of probes) lines.push(`print ${p}`)
+
+  if (spec.kind === 'op') {
+    lines.push('op')
+    lines.push('print all')
+    for (const p of probes) lines.push(`print ${p}`)
+  } else {
+    const vecs = nodeVectors(topo)
+    if (!vecs.length) return abort('电路里没有非参考节点，无法做扫描分析')
+
+    if (spec.kind === 'dc') {
+      const src = topo.branches.find((b) => b.id === spec.source)
+      if (!src) return abort(`扫描源 ${spec.source} 不在电路里`)
+      if (src.type !== 'V' && src.type !== 'I') {
+        return abort(`扫描源 ${spec.source} 必须是电压源或电流源（当前是 ${src.type}）`)
+      }
+      lines.push(`dc ${spiceName(src.id, src.type)} ${spiceNum(spec.start)} ${spiceNum(spec.stop)} ${spiceNum(spec.step)}`)
+      xName = spec.source
+    } else if (spec.kind === 'tran') {
+      lines.push(`tran ${spiceNum(spec.step)} ${spiceNum(spec.stop)}`)
+      xName = 'time'
+    } else {
+      lines.push(`ac ${spec.scale} ${spec.points} ${spiceNum(spec.start)} ${spiceNum(spec.stop)}`)
+      xName = 'frequency'
+    }
+
+    // 一个向量一个文件。wrdata 多向量时 scale 列会重复，列数还随实数/复数变化；
+    // 分开写每份固定 2 列（实数）或 3 列（复数），解析不用猜。
+    vecs.forEach((vec, i) => {
+      const name = `d${i}.txt`
+      lines.push(`wrdata ${name} ${vec}`)
+      files.push(name)
+      vectors.push(vec)
+    })
+  }
+
   lines.push('.endc')
   lines.push('.end')
 
-  return { cir: lines.join('\n'), probes, notes, problems }
+  return { cir: lines.join('\n'), probes, notes, problems, files, vectors, xName, analysis }
 }
 
 /* ── 工作状态判定 ─────────────────────────────────────────── */
@@ -1076,6 +1212,51 @@ export function describeOperatingPoints(doc, devices) {
   return out
 }
 
+/* ── 扫描/瞬态结果处理 ────────────────────────────────────── */
+
+/**
+ * 解析 wrdata 的文本输出。
+ * 实数分析每行 [x, y]；交流分析每行 [x, re, im]，由调用方按 analysis 区分。
+ */
+export function parseWrdata(text) {
+  const rows = []
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const t = line.trim()
+    if (!t) continue
+    const nums = t.split(/\s+/).map(Number)
+    if (!nums.length || nums.some((n) => !Number.isFinite(n))) continue
+    rows.push(nums)
+  }
+  return rows
+}
+
+/** 等间隔降采样，保留首尾点（返回给模型的数据不能是一条几万点的表） */
+export function downsample(points, max = 80) {
+  if (!Array.isArray(points) || points.length <= max) return points || []
+  const out = []
+  const step = (points.length - 1) / (max - 1)
+  for (let i = 0; i < max; i++) out.push(points[Math.round(i * step)])
+  return out
+}
+
+/** 一条曲线的概览：极值、首尾。曲线太长时，这几行比原始数据更有用 */
+export function summarize(points, column = 1) {
+  const ys = points.map((p) => p[column]).filter((v) => Number.isFinite(v))
+  if (!ys.length) return null
+  let min = ys[0]
+  let max = ys[0]
+  for (const v of ys) {
+    if (v < min) min = v
+    if (v > max) max = v
+  }
+  return {
+    min: parseFloat(min.toPrecision(6)),
+    max: parseFloat(max.toPrecision(6)),
+    start: parseFloat(ys[0].toPrecision(6)),
+    final: parseFloat(ys[ys.length - 1].toPrecision(6)),
+  }
+}
+
 /* ── 最终提示词 ───────────────────────────────────────────── */
 
 export const DEFAULT_TEMPLATE = {
@@ -1204,6 +1385,25 @@ export function renderPrompt(doc, topo, eqs, template = DEFAULT_TEMPLATE, soluti
     out.push('## 需要注意')
     for (const w of topo.warnings) out.push(`- ${w}`)
     out.push('')
+  }
+
+  // 扫描/瞬态的结果是曲线，不是一组工作点，单独一段
+  if (solution && solution.ok && Array.isArray(solution.series) && solution.series.length) {
+    const fmt = (v) => (Number.isFinite(v) ? String(parseFloat(v.toPrecision(4))) : '—')
+    out.push(`## 求解器结果（ngspice ${solution.analysis} 分析）`)
+    out.push(`横轴：${solution.xName}。下面每条曲线给出概览和少量采样点 ——`)
+    out.push('这是仿真结果，不是推导过程，请当作一次独立校验；与你的推导不一致时，先查网表和器件参数。')
+    out.push('')
+    for (const s of solution.series) {
+      const sm = s.summary || {}
+      out.push(`### ${s.name}（共 ${s.totalPoints} 点）`)
+      out.push(`- 最小 ${fmt(sm.min)}，最大 ${fmt(sm.max)}，起始 ${fmt(sm.start)}，末值 ${fmt(sm.final)}`)
+      const sample = downsample(s.points, 6)
+      const isAc = s.points[0] && s.points[0].length === 3
+      out.push(`- 采样${isAc ? ' [x, 幅度, 相位°]' : ' [x, y]'}：` +
+        sample.map((p) => `(${p.map(fmt).join(', ')})`).join(' '))
+      out.push('')
+    }
   }
 
   if (solution && solution.ok && solution.solutions && Object.keys(solution.solutions).length) {

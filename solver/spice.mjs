@@ -15,7 +15,7 @@
  */
 
 import { spawn } from 'node:child_process'
-import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -123,10 +123,12 @@ function runOnce(bin, args, { timeoutMs, cwd }) {
 /**
  * 跑一份 ngspice 网表。
  * @param {string} cir 完整的 SPICE 网表文本（含 .control 探针）
+ * @param {{timeoutMs?:number, readFiles?:string[]}} opts
+ *        readFiles：跑完后要从临时目录取回的 wrdata 输出（瞬态/交流用）
  * @returns {Promise<{ok:boolean, nodes?:object, currents?:object, devices?:object,
- *                    stdout?:string, error?:string}>}
+ *                    files?:object, stdout?:string, error?:string}>}
  */
-export async function runSpice(cir, { timeoutMs = 60000 } = {}) {
+export async function runSpice(cir, { timeoutMs = 60000, readFiles = [] } = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-spice-'))
   const file = path.join(dir, 'circuit.cir')
 
@@ -152,11 +154,22 @@ export async function runSpice(cir, { timeoutMs = 60000 } = {}) {
       const err = extractError(text)
       if (err) return { ok: false, error: err, stdout: text }
 
-      if (!Object.keys(parsed.nodes).length && !Object.keys(parsed.devices).length) {
+      // 瞬态/交流的数据在 wrdata 写出的文件里，stdout 只有一个「跑完了」
+      const files = {}
+      for (const name of readFiles) {
+        try {
+          files[name] = await readFile(path.join(dir, name), 'utf8')
+        } catch {
+          files[name] = ''
+        }
+      }
+
+      const hasData = Object.values(files).some((v) => String(v).trim())
+      if (!Object.keys(parsed.nodes).length && !Object.keys(parsed.devices).length && !hasData) {
         return { ok: false, error: 'ngspice 没有输出任何节点电压或器件量', stdout: text }
       }
 
-      return { ok: true, ...parsed, stdout: text }
+      return { ok: true, ...parsed, files, stdout: text }
     }
 
     return { ok: false, error: lastError || INSTALL_HINT }

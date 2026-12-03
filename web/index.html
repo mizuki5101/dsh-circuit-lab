@@ -380,6 +380,19 @@
     font-size: 11px; color: var(--warn); background: var(--warn-soft);
   }
   .kbd-hint { color: var(--faint); font-size: 11px; }
+
+  /* 分析类型选择：只在插件宿主里显示（独立原型没有 ngspice 通道） */
+  .analysis-row {
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    padding: 6px 10px; border-bottom: 1px solid var(--line);
+    font-size: 12px; color: var(--faint);
+  }
+  .analysis-row label { display: flex; gap: 4px; align-items: center; }
+  .analysis-row select, .analysis-row input {
+    font: inherit; font-size: 12px; padding: 2px 4px;
+    background: var(--panel); color: inherit; border: 1px solid var(--line); border-radius: 4px;
+  }
+  .analysis-row input { width: 60px; }
 </style>
 </head>
 <body>
@@ -455,6 +468,17 @@
         <button class="btn small" id="btn-copy">复制</button>
       </div>
       <div class="gen-note">以下由脚本按画布拓扑生成。不含任何解题指令 —— 怎么用由你决定。</div>
+      <div class="analysis-row" id="analysis-row" hidden>
+        <label>分析
+          <select id="analysis-kind">
+            <option value="op">直流工作点</option>
+            <option value="dc">直流扫描</option>
+            <option value="tran">瞬态</option>
+            <option value="ac">交流扫频</option>
+          </select>
+        </label>
+        <span id="analysis-extra"></span>
+      </div>
       <pre id="out-pre"></pre>
       <ul class="warnings" id="warnings"></ul>
     </section>

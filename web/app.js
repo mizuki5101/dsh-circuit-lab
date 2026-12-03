@@ -26,6 +26,13 @@ const state = {
   showCurrent: true,
   ortho: true,          // 正交连线：只允许横平竖直
   solution: null,
+  // 仿真分析参数：kind=op 时走符号/工作点，其余走 ngspice 扫描
+  analysis: {
+    kind: 'op',
+    sweep: { source: '', start: '0', stop: '5', step: '0.1' },
+    tran: { step: '10u', stop: '5m' },
+    ac: { start: '10', stop: '1e6', points: '50' },
+  },
   host: { embedded: false, sessionId: '', exposed: false },
 }
 
@@ -1180,6 +1187,83 @@ function computeOutput() {
   }
 }
 
+let analysisRowKey = ''
+
+/**
+ * 分析类型选择行：只在插件宿主里显示（独立原型没有 ngspice 通道）。
+ * 参数用字符串存，因为用户会写 "10u" 这种工程记法，解析交给后端。
+ */
+function renderAnalysisRow() {
+  const row = $('#analysis-row')
+  if (!row) return
+  row.hidden = !state.host.embedded
+
+  const a = state.analysis
+  const kindSel = $('#analysis-kind')
+  if (kindSel && kindSel.value !== a.kind) kindSel.value = a.kind
+
+  // 只在类型/元件数变化时重建，避免输入过程中被重排打断
+  const key = `${a.kind}:${state.doc.components.length}`
+  if (key === analysisRowKey) return
+  analysisRowKey = key
+
+  const extra = $('#analysis-extra')
+  if (!extra) return
+
+  if (a.kind === 'op') {
+    extra.innerHTML = '<span class="kbd-hint">非线性电路会自动走 ngspice 工作点</span>'
+    return
+  }
+
+  if (a.kind === 'dc') {
+    const sources = state.doc.components
+      .filter((c) => c.type === 'V' || c.type === 'I')
+      .map((c) => c.id)
+    if (!a.sweep.source || !sources.includes(a.sweep.source)) a.sweep.source = sources[0] || ''
+    extra.innerHTML = `
+      <label>扫描源 <select id="sw-src">${sources.length
+        ? sources.map((id) => `<option${id === a.sweep.source ? ' selected' : ''}>${esc(id)}</option>`).join('')
+        : '<option value="">（电路里没有独立源）</option>'}</select></label>
+      <label>起 <input id="sw-start" value="${esc(a.sweep.start)}"></label>
+      <label>止 <input id="sw-stop" value="${esc(a.sweep.stop)}"></label>
+      <label>步 <input id="sw-step" value="${esc(a.sweep.step)}"></label>`
+    const src = $('#sw-src', extra)
+    if (src) src.onchange = (e) => { a.sweep.source = e.target.value }
+    const bind = (sel, set) => {
+      const node = $(sel, extra)
+      if (node) node.oninput = (e) => set(e.target.value)
+    }
+    bind('#sw-start', (v) => { a.sweep.start = v })
+    bind('#sw-stop', (v) => { a.sweep.stop = v })
+    bind('#sw-step', (v) => { a.sweep.step = v })
+    return
+  }
+
+  if (a.kind === 'tran') {
+    extra.innerHTML = `
+      <label>步长 <input id="tr-step" value="${esc(a.tran.step)}"></label>
+      <label>时长 <input id="tr-stop" value="${esc(a.tran.stop)}"></label>
+      <span class="kbd-hint">源要写成 PULSE(...) 才有变化</span>`
+    const s1 = $('#tr-step', extra)
+    if (s1) s1.oninput = (e) => { a.tran.step = e.target.value }
+    const s2 = $('#tr-stop', extra)
+    if (s2) s2.oninput = (e) => { a.tran.stop = e.target.value }
+    return
+  }
+
+  extra.innerHTML = `
+    <label>起频 <input id="ac-start" value="${esc(a.ac.start)}"></label>
+    <label>止频 <input id="ac-stop" value="${esc(a.ac.stop)}"></label>
+    <label>点数 <input id="ac-points" value="${esc(a.ac.points)}"></label>
+    <span class="kbd-hint">源要写成 AC 1</span>`
+  const a1 = $('#ac-start', extra)
+  if (a1) a1.oninput = (e) => { a.ac.start = e.target.value }
+  const a2 = $('#ac-stop', extra)
+  if (a2) a2.oninput = (e) => { a.ac.stop = e.target.value }
+  const a3 = $('#ac-points', extra)
+  if (a3) a3.oninput = (e) => { a.ac.points = e.target.value }
+}
+
 function renderOutput() {
   const { prompt, netlist, topo } = computeOutput()
   const empty = state.doc.components.length === 0
@@ -1205,9 +1289,10 @@ function renderOutput() {
     ? topo.warnings.map((w) => `<li>${esc(w)}</li>`).join('')
     : ''
 
-  // 按钮名跟着后端走：含非线性器件时点它跑的是 ngspice，不叫「符号求解」了
+  // 按钮名跟着后端走：含非线性器件、或选了扫描/瞬态时，跑的是 ngspice
   if (topo && !empty) {
-    el.btnSolve.textContent = hasNonlinear(topo) ? '仿真求解' : '符号求解'
+    const spicy = state.analysis.kind !== 'op' || hasNonlinear(topo)
+    el.btnSolve.textContent = spicy ? '仿真求解' : '符号求解'
   }
 
   syncToHost()
@@ -1227,6 +1312,7 @@ function renderAll() {
   renderCanvas()
   renderPalette()
   renderInspector()
+  renderAnalysisRow()
   renderOutput()
 }
 
@@ -1903,8 +1989,8 @@ async function runSolve() {
 
   const { topo, eqs } = build(state.doc)
 
-  // 含非线性器件时 sympy 只能列线性方程，解出来是欠定的 —— 直接换通道
-  if (hasNonlinear(topo)) { await runSpiceSolve(); return }
+  // 选了扫描/瞬态，或含非线性器件：sympy 都做不了，直接换通道
+  if (state.analysis.kind !== 'op' || hasNonlinear(topo)) { await runSpiceSolve(); return }
 
   const { equations, unknowns, substitutions } = collectEquations(topo, eqs)
 
@@ -1957,13 +2043,20 @@ async function runSpiceSolve() {
   }
 
   el.btnSolve.disabled = true
-  setStatus('仿真中：ngspice 直流工作点…', 'busy')
+  const a = state.analysis
+  setStatus(a.kind === 'op' ? '仿真中：ngspice 直流工作点…' : `仿真中：ngspice ${a.kind} 分析…`, 'busy')
 
   try {
     const res = await fetch('/circuit-lab/sim', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ doc: state.doc }),
+      body: JSON.stringify({
+        doc: state.doc,
+        analysis: a.kind,
+        sweep: a.sweep,
+        tran: a.tran,
+        ac: a.ac,
+      }),
     })
     const data = await res.json()
     if (!res.ok || data.ok === false) {
@@ -1973,9 +2066,15 @@ async function runSpiceSolve() {
       return
     }
     state.solution = data
-    const n = Object.keys(data.solutions || {}).length
-    const states = (data.operatingPoints || []).map((p) => `${p.id} ${p.state}`).join('、')
-    setStatus(`仿真完成：${n} 个量${states ? '；' + states : ''}`, 'ok')
+
+    if (data.analysis && data.analysis !== 'op') {
+      const n = (data.series || []).length
+      setStatus(`仿真完成：${data.analysis} 分析，${n} 条曲线（横轴 ${data.xName}）`, 'ok')
+    } else {
+      const n = Object.keys(data.solutions || {}).length
+      const states = (data.operatingPoints || []).map((p) => `${p.id} ${p.state}`).join('、')
+      setStatus(`仿真完成：${n} 个量${states ? '；' + states : ''}`, 'ok')
+    }
     renderOutput()
   } catch (error) {
     state.solution = null
@@ -2847,6 +2946,16 @@ function bind() {
 
   el.btnExtract.addEventListener('click', runExtract)
   el.btnSolve.addEventListener('click', runSolve)
+
+  const analysisKind = $('#analysis-kind')
+  if (analysisKind) {
+    analysisKind.onchange = (e) => {
+      state.analysis.kind = e.target.value
+      analysisRowKey = ''   // 强制重建参数区
+      renderAnalysisRow()
+      renderOutput()
+    }
+  }
 
   const exposeBox = $('#expose-tool')
   if (exposeBox) {

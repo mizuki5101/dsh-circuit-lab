@@ -432,5 +432,105 @@ const toolRoute = findRoute('/circuit-lab/tool')
   ok('提示词带工作状态与判据', /D1（D）：导通/.test(text) && /判据：i_D > 0/.test(text), text.slice(-260))
 }
 
+/* ── 17. 直流扫描 / 瞬态 / 交流 ─────────────────────────── */
+
+{
+  const def = registered[0]
+
+  // 二极管伏安特性
+  const dc = await def.execute({
+    analysis: 'dc',
+    netlist: {
+      ground: 'GND',
+      branches: [
+        { id: 'V1', type: 'V', value: '0', a: 'A', b: 'GND' },
+        { id: 'R1', type: 'R', value: '1k', a: 'A', b: 'B' },
+        { id: 'D1', type: 'D', value: '0.7', a: 'B', b: 'GND' },
+      ],
+    },
+    sweep: { source: 'V1', start: 0, stop: 5, step: 0.5 },
+  }, { agent })
+  const vb = (dc.series || []).find((s) => s.name === 'v_B')
+  ok('dc 返回曲线', dc.analysis === 'dc' && !!vb, JSON.stringify(dc).slice(0, 130))
+  ok('二极管伏安有钳位特征', vb && vb.summary.max > 0.6 && vb.summary.max < 1.0, JSON.stringify(vb && vb.summary))
+
+  // RC 充电：PULSE 源 + 1ms 时间常数
+  const tr = await def.execute({
+    analysis: 'tran',
+    netlist: {
+      ground: 'GND',
+      branches: [
+        { id: 'V1', type: 'V', value: 'PULSE(0 5 0 1n 1n 10m 20m)', a: 'IN', b: 'GND' },
+        { id: 'R1', type: 'R', value: '1k', a: 'IN', b: 'A' },
+        { id: 'C1', type: 'C', value: '1u', a: 'A', b: 'GND' },
+      ],
+    },
+    tran: { step: '50u', stop: '5m' },
+  }, { agent })
+  const va = (tr.series || []).find((s) => s.name === 'v_A')
+  ok('tran 返回曲线', tr.analysis === 'tran' && !!va, JSON.stringify(tr).slice(0, 130))
+  ok('RC 充电到 5V 附近', va && va.summary.final > 4.5, JSON.stringify(va && va.summary))
+  ok('瞬态点做了降采样', va && va.points.length <= 80 && va.totalPoints > 80,
+    va ? `${va.points.length}/${va.totalPoints}` : '')
+
+  // RC 低通幅频
+  const ac = await def.execute({
+    analysis: 'ac',
+    netlist: {
+      ground: 'GND',
+      branches: [
+        { id: 'V1', type: 'V', value: 'AC 1', a: 'IN', b: 'GND' },
+        { id: 'R1', type: 'R', value: '1k', a: 'IN', b: 'A' },
+        { id: 'C1', type: 'C', value: '1u', a: 'A', b: 'GND' },
+      ],
+    },
+    ac: { start: 10, stop: 1e5, points: 20 },
+  }, { agent })
+  const vacc = (ac.series || []).find((s) => s.name === 'v_A')
+  ok('ac 返回幅频', ac.analysis === 'ac' && !!vacc, JSON.stringify(ac).slice(0, 130))
+  ok('低通高频衰减', vacc && vacc.summary.min < 0.05, JSON.stringify(vacc && vacc.summary))
+  ok('ac 点是 [f, 幅度, 相位]', vacc && vacc.points[0].length === 3, JSON.stringify(vacc && vacc.points[0]))
+
+  // 参数缺失要报错，不能猜一个步长跑出条假曲线
+  const bare = await def.execute({
+    analysis: 'tran',
+    netlist: {
+      ground: 'GND',
+      branches: [
+        { id: 'V1', type: 'V', value: '1', a: 'A', b: 'GND' },
+        { id: 'R1', type: 'R', value: '1k', a: 'A', b: 'GND' },
+      ],
+    },
+  }, { agent })
+  ok('缺 tran 参数要报错', /要指定 tran/.test(bare.error || ''), String(bare.error).slice(0, 90))
+
+  // 符号后端做不了瞬态
+  const conflict = await def.execute({ analysis: 'tran', engine: 'symbolic' }, { agent })
+  ok('符号后端拒绝瞬态', /只能走 ngspice/.test(conflict.error || ''), String(conflict.error).slice(0, 90))
+}
+
+/* ── 18. 曲线也进提示词 ─────────────────────────────────── */
+
+{
+  const topo = {
+    stats: { nodeCount: 2, branchCount: 1, independentLoops: 0, transformerCount: 0 },
+    nets: [], branches: [], terminals: [], transformers: [], warnings: [],
+  }
+  const text = renderPrompt({ title: '', components: [], wires: [] }, topo, null, null, {
+    ok: true,
+    engine: 'spice',
+    analysis: 'tran',
+    xName: 'time',
+    series: [{
+      name: 'v_A',
+      totalPoints: 129,
+      summary: { min: 0, max: 5, start: 0, final: 4.9663 },
+      points: [[0, 0], [1e-3, 3.16], [5e-3, 4.9663]],
+    }],
+  })
+  ok('提示词带曲线概览', /ngspice tran 分析/.test(text), '')
+  ok('曲线给出末值与采样', /末值 4\.966/.test(text) && /\(0, 0\)/.test(text), text.slice(-320))
+}
+
 console.log(`\n${fail === 0 ? '全部通过' : '有失败项'}：${pass} 通过 / ${fail} 失败`)
 process.exit(fail === 0 ? 0 : 1)
