@@ -1264,6 +1264,79 @@ function renderAnalysisRow() {
   if (a3) a3.oninput = (e) => { a.ac.points = e.target.value }
 }
 
+/**
+ * 曲线图。扫描/瞬态结果只看文字表格判断不了形状，这里画一张最小的折线图。
+ * 不做交互、不做坐标刻度细分 —— 它的作用是「一眼看出对不对」，精确数值看下面的表。
+ */
+function renderChart() {
+  const box = $('#chart')
+  if (!box) return
+
+  const sol = state.solution
+  const series = (sol && Array.isArray(sol.series) ? sol.series : [])
+    .filter((s) => s && Array.isArray(s.points) && s.points.length)
+  if (!series.length) {
+    box.hidden = true
+    box.innerHTML = ''
+    return
+  }
+
+  let x0 = Infinity
+  let x1 = -Infinity
+  let y0 = Infinity
+  let y1 = -Infinity
+  for (const s of series) {
+    for (const p of s.points) {
+      if (!Number.isFinite(p[0]) || !Number.isFinite(p[1])) continue
+      if (p[0] < x0) x0 = p[0]
+      if (p[0] > x1) x1 = p[0]
+      if (p[1] < y0) y0 = p[1]
+      if (p[1] > y1) y1 = p[1]
+    }
+  }
+  if (!Number.isFinite(x0) || !Number.isFinite(y0) || x1 === x0) {
+    box.hidden = true
+    box.innerHTML = ''
+    return
+  }
+  if (y1 === y0) { y0 -= 1; y1 += 1 }
+
+  const W = 660
+  const H = 190
+  const LEFT = 44
+  const RIGHT = 12
+  const TOP = 22
+  const BOTTOM = 26
+  const sx = (x) => LEFT + ((x - x0) / (x1 - x0)) * (W - LEFT - RIGHT)
+  const sy = (y) => H - BOTTOM - ((y - y0) / (y1 - y0)) * (H - TOP - BOTTOM)
+  const short = (v) => (Math.abs(v) >= 1000 || (v !== 0 && Math.abs(v) < 0.01)
+    ? Number(v).toExponential(1)
+    : String(parseFloat(Number(v).toPrecision(4))))
+
+  const colors = ['var(--accent, #4c8dff)', '#e0564a', '#2f9e44', '#c99000', '#8250df', '#0b7285']
+  const paths = series.map((s, i) => {
+    const d = s.points
+      .map((p, k) => `${k ? 'L' : 'M'}${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`)
+      .join('')
+    return `<path d="${d}" fill="none" stroke="${colors[i % colors.length]}" stroke-width="1.6"/>`
+  }).join('')
+
+  const legend = series.slice(0, 6).map((s, i) =>
+    `<text x="${LEFT + i * 96}" y="13" font-size="11" fill="${colors[i % colors.length]}">${esc(s.name)}</text>`,
+  ).join('')
+
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img">
+    <line x1="${LEFT}" y1="${H - BOTTOM}" x2="${W - RIGHT}" y2="${H - BOTTOM}" stroke="currentColor" stroke-opacity="0.25"/>
+    <line x1="${LEFT}" y1="${TOP}" x2="${LEFT}" y2="${H - BOTTOM}" stroke="currentColor" stroke-opacity="0.25"/>
+    ${paths}
+    ${legend}
+    <text x="${LEFT}" y="${H - 8}" font-size="10" fill="currentColor" fill-opacity="0.6">${esc(sol.xName || '')}</text>
+    <text x="4" y="${TOP + 4}" font-size="10" fill="currentColor" fill-opacity="0.6">${short(y1)}</text>
+    <text x="4" y="${H - BOTTOM}" font-size="10" fill="currentColor" fill-opacity="0.6">${short(y0)}</text>
+  </svg>`
+  box.hidden = false
+}
+
 function renderOutput() {
   const { prompt, netlist, topo } = computeOutput()
   const empty = state.doc.components.length === 0
@@ -1295,6 +1368,7 @@ function renderOutput() {
     el.btnSolve.textContent = spicy ? '仿真求解' : '符号求解'
   }
 
+  renderChart()
   syncToHost()
 }
 
@@ -2160,8 +2234,33 @@ const DEMO_DOC = {
 }
 
 
-function loadDemo() {
-  state.doc = JSON.parse(JSON.stringify(DEMO_DOC))
+/**
+ * 第二个示例：半波整流。放它的理由是让非线性能力可以被点到 ——
+ * 线性示例永远不会触发 ngspice 通道，用户根本发现不了求解器换后端了。
+ */
+const DEMO_NONLINEAR = {
+  title: '二极管整流：u_i = 5sin(2π·1kHz·t) 经 1kΩ 与二极管串联到地，求 u_o。点「仿真求解」看波形。',
+  components: [
+    { id: 'V1', type: 'V', x: 260, y: 400, rot: 0, value: 'SIN(0 5 1k)', props: {} },
+    { id: 'R1', type: 'R', x: 380, y: 340, rot: 90, value: '1kΩ', props: {} },
+    { id: 'D1', type: 'D', x: 480, y: 340, rot: 90, value: '0.7V', props: {} },
+    { id: 'G1', type: 'GND', x: 300, y: 460, rot: 0, props: {} },
+  ],
+  wires: [
+    { a: { comp: 'V1', pin: '+' }, b: { comp: 'R1', pin: '1' } },
+    { a: { comp: 'R1', pin: '2' }, b: { comp: 'D1', pin: 'A' } },
+    { a: { comp: 'D1', pin: 'K' }, b: { comp: 'G1', pin: '0' } },
+    { a: { comp: 'V1', pin: '-' }, b: { comp: 'G1', pin: '0' } },
+  ],
+  notes: [],
+}
+
+const DEMOS = [DEMO_DOC, DEMO_NONLINEAR]
+let demoIndex = 0
+
+
+function loadDemo(doc = DEMO_DOC) {
+  state.doc = JSON.parse(JSON.stringify(doc))
   state.sel = null
   orthogonalizeWires()      // 示例是按斜线摆的，先拉成直角，和正交模式一致
   $('#title-input').value = state.doc.title
@@ -2990,8 +3089,10 @@ function bind() {
   $$('.tab').forEach((t) => t.addEventListener('click', () => switchTab(t.dataset.tab)))
   $('#btn-copy').addEventListener('click', copyOutput)
   $('#btn-demo').addEventListener('click', () => {
-    loadDemo()
-    setStatus('已载入示例：反相放大电路，可以直接改元件和参数')
+    const demo = DEMOS[demoIndex % DEMOS.length]
+    demoIndex += 1
+    loadDemo(demo)
+    setStatus(`已载入示例：${demo.title}（再点一次换下一个）`)
   })
   $('#btn-save').addEventListener('click', saveDoc)
   $('#btn-load').addEventListener('change', async (e) => {
@@ -3060,8 +3161,8 @@ function init() {
     btnSolve: $('#btn-solve'),
   }
   bind()
-  renderAll()
-  resetHistory()      // 记录初始状态，第一次撤销才能回到「空画布」
+  // 先确定是不是嵌在插件里 —— 分析选择行是否显示依赖这个标志，
+  // 必须在第一次 renderAll 之前设好，否则它永远是隐藏的。
   const params = new URLSearchParams(location.search)
   state.host.embedded = params.get('embed') === '1'
   state.host.sessionId = params.get('session') || ''
@@ -3071,6 +3172,8 @@ function init() {
     const wrap = $('#expose-wrap')
     if (wrap) wrap.hidden = false
   }
+  renderAll()
+  resetHistory()      // 记录初始状态，第一次撤销才能回到「空画布」
   if (params.has('demo')) loadDemo()
   if (params.has('autosolve')) setTimeout(runSolve, 80)
   if (params.has('uicheck')) {

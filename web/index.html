@@ -393,6 +393,14 @@
     background: var(--panel); color: inherit; border: 1px solid var(--line); border-radius: 4px;
   }
   .analysis-row input { width: 60px; }
+
+  /* 扫描/瞬态曲线：只在有 series 时显示 */
+  #chart {
+    padding: 6px 10px 0;
+    border-bottom: 1px solid var(--line);
+    line-height: 0;
+  }
+  #chart svg { display: block; }
 </style>
 </head>
 <body>
@@ -479,6 +487,7 @@
         </label>
         <span id="analysis-extra"></span>
       </div>
+      <div id="chart" hidden></div>
       <pre id="out-pre"></pre>
       <ul class="warnings" id="warnings"></ul>
     </section>
